@@ -39,6 +39,7 @@ interface ListingData {
   created_at: string;
   claims: DisclosureClaim[];
   decryption_key?: string;
+  bounty_locked_at?: string;
 }
 
 export default function ListingDetailPage({ params }: { params: { id: string } }) {
@@ -120,6 +121,7 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
                   created_at: l.created_at || new Date().toISOString(),
                   claims: l.claims || [],
                   decryption_key: l.escrow?.decryption_key,
+                  bounty_locked_at: l.escrow?.bounty_locked_at || l.bounty_locked_at,
                 };
               }
               const nextDecryptionKey = l.escrow?.decryption_key || prev.decryption_key;
@@ -127,12 +129,14 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
               const nextStatus = l.status || prev.status;
               const nextVendorAddress = l.vendor?.wallet_address || l.vendor_address || prev.vendor_address;
               const nextVendorProfile = l.vendor?.profile_name || prev.vendor_profile;
+              const nextBountyLockedAt = l.escrow?.bounty_locked_at || l.bounty_locked_at || prev.bounty_locked_at;
               if (
                 nextDecryptionKey !== prev.decryption_key ||
                 nextClaims !== prev.claims ||
                 nextStatus !== prev.status ||
                 nextVendorAddress !== prev.vendor_address ||
-                nextVendorProfile !== prev.vendor_profile
+                nextVendorProfile !== prev.vendor_profile ||
+                nextBountyLockedAt !== prev.bounty_locked_at
               ) {
                 return {
                   ...prev,
@@ -141,6 +145,7 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
                   status: nextStatus,
                   vendor_address: nextVendorAddress,
                   vendor_profile: nextVendorProfile,
+                  bounty_locked_at: nextBountyLockedAt,
                 };
               }
               return prev;
@@ -433,6 +438,7 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
               vendorAddress={listing.vendor_address}
               currentStage={currentStage}
               commitTimestamp={listing.created_at ? Math.floor(new Date(listing.created_at).getTime() / 1000) : undefined}
+              bountyLockedAt={listing.bounty_locked_at ? Math.floor(new Date(listing.bounty_locked_at).getTime() / 1000) : undefined}
               decryptionKey={listing.decryption_key}
               onStageChange={handleStageChange}
               onDownloadPayload={handleDownloadPayload}

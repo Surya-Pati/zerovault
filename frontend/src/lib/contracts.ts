@@ -210,8 +210,9 @@ export async function revealAndClaimOnChain(
   if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
 
   const formattedRoot = merkleRoot.startsWith('0x') ? merkleRoot : `0x${merkleRoot}`;
-  const normalizedKey = normalizeHexKey(decryptionKey);
-  const keyBytes = `0x${normalizedKey}`;
+  const cleanKey = normalizeHexKey(decryptionKey);
+  const hex = `0x${cleanKey}`;
+  const keyBytes = isHexString(hex, 32) ? hex : toUtf8Bytes(cleanKey);
   const formattedEncryptedKey = encryptedKeyForBuyer.startsWith('0x') ? encryptedKeyForBuyer : `0x${encryptedKeyForBuyer}`;
   const tx = await contract.revealAndClaim(formattedRoot, keyBytes, formattedEncryptedKey);
   const receipt = await tx.wait();

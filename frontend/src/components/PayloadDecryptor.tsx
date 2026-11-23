@@ -156,6 +156,8 @@ export const PayloadDecryptor: React.FC<PayloadDecryptorProps> = ({
             console.warn('ECIES unwrapping attempt deferred:', eciesErr);
             throw new Error(`Failed to unwrap ECIES key with buyer private key: ${eciesErr?.message || eciesErr}`);
           }
+        } else {
+          throw new Error('This decryption key is ECIES-encrypted. Please enter your Buyer Secp256k1 Private Key to unwrap it.');
         }
       }
 
@@ -174,7 +176,7 @@ export const PayloadDecryptor: React.FC<PayloadDecryptorProps> = ({
     } catch (err: any) {
       console.error('Decryption failed:', err);
       setErrorMessage(
-        'Decryption failed: Tag mismatch or invalid key/IV. Ensure key matches settled escrow commitment.'
+        err?.message || 'Decryption failed: Tag mismatch or invalid key/IV. Ensure key matches settled escrow commitment.'
       );
       setStatus('ERROR');
     }

@@ -58,6 +58,7 @@ export default function EscrowProgressStepper({
   merkleRoot,
   keyHash,
   priceEth,
+  sellerAddress,
   vendorAddress,
   currentStage = "COMMITTED",
   commitTimestamp = Math.floor((Date.now() - 86400000) / 1000),
@@ -67,7 +68,17 @@ export default function EscrowProgressStepper({
   onDownloadPayload,
 }: EscrowProgressStepperProps) {
   const { user, refreshUser } = useAuth();
-  const activeRole = user?.role === 'BUYER' ? 'BUYER' : 'SELLER';
+  const userWallet = user?.wallet_address?.toLowerCase();
+  const isSellerWallet = Boolean(
+    userWallet && sellerAddress && sellerAddress !== "0x..." && userWallet === sellerAddress.toLowerCase()
+  );
+  const isVendorWallet = Boolean(
+    userWallet &&
+    vendorAddress &&
+    vendorAddress !== "0x0000000000000000000000000000000000000000" &&
+    userWallet === vendorAddress.toLowerCase()
+  );
+  const activeRole = isSellerWallet ? 'SELLER' : isVendorWallet ? 'BUYER' : (user?.role === 'BUYER' ? 'BUYER' : 'SELLER');
 
   const [decryptionKeyInput, setDecryptionKeyInput] = useState<string>("");
   
