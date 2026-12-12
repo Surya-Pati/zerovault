@@ -13,6 +13,7 @@ import { handleContractEvent, Web3BridgeService } from '../services/bridge';
 import { ListingStatus } from '@prisma/client';
 import { getCsrfForSession } from './helpers';
 import { destroyRpcProviders } from '../services/escrow.service';
+import { migratePayload } from '../services/payloadWorker';
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -540,6 +541,7 @@ describe('Module 4: Hardened Listings, Auth, Admin & Web3 Bridge Security Tests'
         keyHash: KEY_HASH,
         encryptedKey: '0x' + 'aa'.repeat(93),
       });
+      await migratePayload('listing-committed').catch(() => {});
 
       expect(result).toBeDefined();
       expect(result?.listing.status).toBe(ListingStatus.SETTLED);

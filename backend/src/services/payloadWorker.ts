@@ -207,28 +207,40 @@ export function startPayloadWorker(options?: PayloadWorkerOptions) {
   ensureStorageDirectories();
 
   const intervalMs = options?.intervalMs ?? 30000;
-  let isSweeping = false;
+  let activeSweep: Promise<void> | null = null;
+  let stopped = false;
 
-  const runSweep = async () => {
-    if (isSweeping) return;
-    isSweeping = true;
-    try {
-      await processSettledListings();
-    } catch (err) {
-      console.error('[PayloadWorker] Sweep error:', err);
-    } finally {
-      isSweeping = false;
-    }
+  const runSweep = (): Promise<void> => {
+    if (stopped) return activeSweep ?? Promise.resolve();
+    if (activeSweep) return activeSweep;
+
+    activeSweep = (async () => {
+      try {
+        await processSettledListings();
+      } catch (err) {
+        console.error('[PayloadWorker] Sweep error:', err);
+      } finally {
+        activeSweep = null;
+      }
+    })();
+    return activeSweep;
   };
 
   console.log(`[PayloadWorker] Starting background payload migration worker (interval: ${intervalMs}ms)...`);
-  runSweep();
+  void runSweep();
 
-  const timer = setInterval(runSweep, intervalMs);
+  const timer = setInterval(() => {
+    void runSweep();
+  }, intervalMs);
+  timer.unref?.();
 
   return {
-    stop: () => {
+    stop: async () => {
+      stopped = true;
       clearInterval(timer);
+      if (activeSweep) {
+        await activeSweep;
+      }
       console.log('[PayloadWorker] Worker stopped.');
     },
   };

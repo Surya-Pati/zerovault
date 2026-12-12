@@ -228,8 +228,21 @@ describe('Web3BridgeService & Event Reconciliation', () => {
 
       // Verify live listener dispatch handles SettlementConfirmed cleanly
       expect(typeof mockOnHandlers['SettlementConfirmed']).toBe('function');
+      mockPrisma.vulnerabilityListing.update.mockClear();
       mockOnHandlers['SettlementConfirmed'](ESCROW_ID, KEY_HASH, '0xdeadbeef');
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise<void>((resolve, reject) => {
+        const deadline = Date.now() + 2000;
+        const poll = () => {
+          if (mockPrisma.vulnerabilityListing.update.mock.calls.length > 0) {
+            setImmediate(resolve);
+          } else if (Date.now() > deadline) {
+            reject(new Error('Timed out waiting for SettlementConfirmed handler'));
+          } else {
+            setTimeout(poll, 5);
+          }
+        };
+        poll();
+      });
     } finally {
       bridge.stop();
     }

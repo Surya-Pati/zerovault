@@ -25,7 +25,7 @@ const server = app.listen(port, () => {
       provider = new JsonRpcProvider(rpcUrl, undefined, { polling: true, pollingInterval });
     }
 
-    let workerHandle: { stop: () => void } | null = null;
+    let workerHandle: { stop: () => Promise<void> | void } | null = null;
     let bridge: Web3BridgeService | null = null;
 
     try {
@@ -45,7 +45,7 @@ const server = app.listen(port, () => {
 
     const shutdown = async (signal: string) => {
       console.log(`[Shutdown] Received ${signal}. Closing services...`);
-      workerHandle?.stop();
+      await workerHandle?.stop();
       bridge?.stop();
       destroyRpcProviders();
       server.close(async () => {

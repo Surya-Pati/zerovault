@@ -505,7 +505,7 @@ describe('Backend Edge Cases & Security Coverage', () => {
         expect(await migratePayload('550e8400-e29b-41d4-a716-446655440088')).toBe(false);
 
         const worker = startPayloadWorker({ intervalMs: 60000 });
-        worker.stop();
+        await worker.stop();
       } finally {
         if (fs.existsSync(pubFile)) fs.unlinkSync(pubFile);
         if (fs.existsSync(privFile)) fs.unlinkSync(privFile);

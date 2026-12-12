@@ -12,6 +12,7 @@ import path from 'path';
 import fs from 'fs';
 import { getCsrfForSession } from './helpers';
 import { destroyRpcProviders } from '../services/escrow.service';
+import { migratePayload } from '../services/payloadWorker';
 
 const rawKeyHex = '51817fde805258957d8b68186c708b11ac91c5ddb134e031086afb9063229fea';
 const keyHash = keccak256(toUtf8Bytes(rawKeyHex)).toLowerCase();
@@ -209,15 +210,16 @@ describe('ZeroVault Backend Integration Tests', () => {
       });
   });
 
-  afterAll(() => {
-    jest.restoreAllMocks();
-    destroyRpcProviders();
+  afterAll(async () => {
     if (listingId) {
+      await migratePayload(listingId).catch(() => {});
       const priv = path.join(__dirname, '../../storage/private', `${listingId}.enc`);
       const pub = path.join(__dirname, '../../storage/public', `${listingId}.enc`);
       if (fs.existsSync(priv)) fs.unlinkSync(priv);
       if (fs.existsSync(pub)) fs.unlinkSync(pub);
     }
+    jest.restoreAllMocks();
+    destroyRpcProviders();
   });
 
   it('GET /api/health should return status ok', async () => {

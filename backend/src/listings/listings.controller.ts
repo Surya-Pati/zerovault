@@ -781,17 +781,16 @@ export const downloadPayload = async (req: Request, res: Response) => {
     let payloadFilePath: string | null = null;
     const safeStoragePrefix = STORAGE_BASE.endsWith(path.sep) ? STORAGE_BASE : `${STORAGE_BASE}${path.sep}`;
 
-    if (listing.encrypted_payload_uri && (await fileExists(listing.encrypted_payload_uri))) {
+    // Prefer private storage first: migratePayload atomically writes here before unlinking public storage.
+    const privateCandidate = path.join(PRIVATE_STORAGE_DIR, filename);
+    if (await fileExists(privateCandidate)) {
+      payloadFilePath = path.resolve(privateCandidate);
+    }
+
+    if (!payloadFilePath && listing.encrypted_payload_uri && (await fileExists(listing.encrypted_payload_uri))) {
       const resolved = path.resolve(listing.encrypted_payload_uri);
       if (resolved.startsWith(safeStoragePrefix)) {
         payloadFilePath = resolved;
-      }
-    }
-
-    if (!payloadFilePath) {
-      const privateCandidate = path.join(PRIVATE_STORAGE_DIR, filename);
-      if (await fileExists(privateCandidate)) {
-        payloadFilePath = path.resolve(privateCandidate);
       }
     }
 
