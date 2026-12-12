@@ -12,6 +12,7 @@ import app from '../app';
 import { handleContractEvent, Web3BridgeService } from '../services/bridge';
 import { ListingStatus } from '@prisma/client';
 import { getCsrfForSession } from './helpers';
+import { destroyRpcProviders } from '../services/escrow.service';
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -313,6 +314,7 @@ describe('Module 4: Hardened Listings, Auth, Admin & Web3 Bridge Security Tests'
 
   afterAll(() => {
     jest.restoreAllMocks();
+    destroyRpcProviders();
   });
 
   describe('Retired /api/escrow/* routes', () => {

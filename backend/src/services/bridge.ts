@@ -262,6 +262,7 @@ export class Web3BridgeService {
   private contractAddress: string;
   private retryDelayMs: number;
   private maxRetries: number;
+  private injectedProvider: ethers.Provider | null = null;
   private provider: ethers.Provider | null = null;
   private contract: Contract | null = null;
   private listening: boolean = false;
@@ -280,6 +281,7 @@ export class Web3BridgeService {
     this.retryDelayMs = config?.retryDelayMs || 5000;
     this.maxRetries = config?.maxRetries ?? Infinity;
     if (config?.provider) {
+      this.injectedProvider = config.provider;
       this.provider = config.provider;
     }
   }
@@ -300,12 +302,16 @@ export class Web3BridgeService {
 
     try {
       if (!this.provider) {
-        const isLocal = this.rpcUrl.includes('127.0.0.1') || this.rpcUrl.includes('localhost');
-        const pollingInterval = Number(process.env.RPC_POLLING_INTERVAL_MS || (isLocal ? 1000 : 12000));
-        this.provider = new JsonRpcProvider(this.rpcUrl, undefined, {
-          polling: true,
-          pollingInterval,
-        });
+        if (this.injectedProvider && !(this.injectedProvider as { destroyed?: boolean }).destroyed) {
+          this.provider = this.injectedProvider;
+        } else {
+          const isLocal = this.rpcUrl.includes('127.0.0.1') || this.rpcUrl.includes('localhost');
+          const pollingInterval = Number(process.env.RPC_POLLING_INTERVAL_MS || (isLocal ? 1000 : 12000));
+          this.provider = new JsonRpcProvider(this.rpcUrl, undefined, {
+            polling: true,
+            pollingInterval,
+          });
+        }
       }
 
       await this.provider.getNetwork();

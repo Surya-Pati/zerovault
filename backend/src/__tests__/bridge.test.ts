@@ -78,10 +78,15 @@ describe('Web3BridgeService & Event Reconciliation', () => {
   it('rejects construction when contractAddress is missing or zero', () => {
     const prevAddr = process.env.ZEROVAULT_CONTRACT_ADDRESS;
     delete process.env.ZEROVAULT_CONTRACT_ADDRESS;
-    expect(
-      () => new Web3BridgeService({ contractAddress: '0x0000000000000000000000000000000000000000' })
-    ).toThrow(/ZEROVAULT_CONTRACT_ADDRESS/);
-    process.env.ZEROVAULT_CONTRACT_ADDRESS = prevAddr;
+    try {
+      expect(
+        () => new Web3BridgeService({ contractAddress: '0x0000000000000000000000000000000000000000' })
+      ).toThrow(/ZEROVAULT_CONTRACT_ADDRESS/);
+    } finally {
+      if (prevAddr !== undefined) {
+        process.env.ZEROVAULT_CONTRACT_ADDRESS = prevAddr;
+      }
+    }
   });
 
   it('handles unhandled event names and missing listings gracefully', async () => {
@@ -209,23 +214,25 @@ describe('Web3BridgeService & Event Reconciliation', () => {
       maxRetries: 2,
     });
 
-    await bridge.start();
-    expect(bridge.isListening()).toBe(true);
-    // Already listening guard
-    await bridge.start();
+    try {
+      await bridge.start();
+      expect(bridge.isListening()).toBe(true);
+      // Already listening guard
+      await bridge.start();
 
-    expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
-      where: { wallet_address: BUYER_WALLET.toLowerCase() },
-      data: { verified_buyer: true },
-    });
-    expect(mockPrisma.user.create).toHaveBeenCalled();
+      expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
+        where: { wallet_address: BUYER_WALLET.toLowerCase() },
+        data: { verified_buyer: true },
+      });
+      expect(mockPrisma.user.create).toHaveBeenCalled();
 
-    // Verify live listener dispatch handles SettlementConfirmed cleanly
-    expect(typeof mockOnHandlers['SettlementConfirmed']).toBe('function');
-    mockOnHandlers['SettlementConfirmed'](ESCROW_ID, KEY_HASH, '0xdeadbeef');
-    await new Promise((r) => setTimeout(r, 10));
-
-    bridge.stop();
+      // Verify live listener dispatch handles SettlementConfirmed cleanly
+      expect(typeof mockOnHandlers['SettlementConfirmed']).toBe('function');
+      mockOnHandlers['SettlementConfirmed'](ESCROW_ID, KEY_HASH, '0xdeadbeef');
+      await new Promise((r) => setTimeout(r, 10));
+    } finally {
+      bridge.stop();
+    }
     expect(bridge.isListening()).toBe(false);
     expect(providerDestroy).toHaveBeenCalled();
   });
@@ -244,19 +251,23 @@ describe('Web3BridgeService & Event Reconciliation', () => {
       maxRetries: 2,
     });
 
-    await bridge.start();
-    expect(bridge.isListening()).toBe(false);
-    expect(bridge.getRetryCount()).toBe(1);
-    bridge.stop();
+    try {
+      await bridge.start();
+      expect(bridge.isListening()).toBe(false);
+      expect(bridge.getRetryCount()).toBe(1);
+      bridge.stop();
 
-    mockPrisma.syncState.findUnique.mockResolvedValueOnce(null);
-    mockPrisma.syncState.create.mockResolvedValueOnce({ id: 'singleton', last_processed_block: 0 });
-    mockQueryFilter.mockRejectedValueOnce(new Error('RPC range limit exceeded'));
+      mockPrisma.syncState.findUnique.mockResolvedValueOnce(null);
+      mockPrisma.syncState.create.mockResolvedValueOnce({ id: 'singleton', last_processed_block: 0 });
+      mockQueryFilter.mockRejectedValueOnce(new Error('RPC range limit exceeded'));
 
-    await bridge.start();
-    expect(bridge.isListening()).toBe(true);
-    // SyncState should NOT be updated past block 0 when chunk query failed
-    expect(mockPrisma.syncState.update).not.toHaveBeenCalled();
-    bridge.stop();
+      await bridge.start();
+      expect(bridge.isListening()).toBe(true);
+      expect(fakeProvider.getCode).toHaveBeenCalledTimes(2);
+      // SyncState should NOT be updated past block 0 when chunk query failed
+      expect(mockPrisma.syncState.update).not.toHaveBeenCalled();
+    } finally {
+      bridge.stop();
+    }
   });
 });

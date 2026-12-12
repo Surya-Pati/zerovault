@@ -2,6 +2,7 @@
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
+  setupFiles: ['<rootDir>/src/__tests__/jest.setup.ts'],
   testMatch: ['**/*.test.ts'],
   moduleNameMapper: {
     '^@zerovault/shared$': '<rootDir>/../shared/src/index.ts',
