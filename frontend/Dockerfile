@@ -1,5 +1,5 @@
 # Production Dockerfile for ZeroVault Frontend (Next.js Standalone, build context: monorepo root)
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 RUN corepack enable && corepack prepare pnpm@11.24.0 --activate
 
@@ -34,7 +34,7 @@ RUN mkdir -p /app/frontend/public && pnpm --filter frontend build
 # ---------------------------------------------
 # Production runner image
 # ---------------------------------------------
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production

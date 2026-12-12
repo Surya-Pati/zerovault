@@ -1,5 +1,5 @@
 # Production Dockerfile for ZeroVault Backend (build context: monorepo root)
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 RUN corepack enable && corepack prepare pnpm@11.24.0 --activate
 
@@ -27,7 +27,7 @@ RUN mkdir -p /app/deploy/prisma && cp -r /app/backend/prisma/* /app/deploy/prism
 # ---------------------------------------------
 # Runner stage
 # ---------------------------------------------
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 
 RUN apk add --no-cache openssl
 
