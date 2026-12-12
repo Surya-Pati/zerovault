@@ -1,7 +1,7 @@
 # Production Dockerfile for ZeroVault Backend (build context: monorepo root)
 FROM node:20-alpine AS builder
 
-RUN corepack enable
+RUN corepack enable && corepack prepare pnpm@11.24.0 --activate
 
 WORKDIR /app
 
