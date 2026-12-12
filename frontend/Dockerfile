@@ -1,20 +1,21 @@
-# Production Dockerfile for ZeroVault Frontend (Next.js Standalone)
-FROM node:20-alpine AS deps
-RUN apk add --no-cache libc6-compat
-WORKDIR /app
-
-COPY package*.json ./
-RUN npm ci
-
-# ---------------------------------------------
-# Rebuild source code only when needed
-# ---------------------------------------------
+# Production Dockerfile for ZeroVault Frontend (Next.js Standalone, build context: monorepo root)
 FROM node:20-alpine AS builder
-WORKDIR /app
-COPY --from=deps /app/node_modules ./node_modules
-COPY . .
 
-# Pass build-time environment variables for Next.js static optimization
+RUN corepack enable
+
+WORKDIR /app
+
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+COPY shared/package.json ./shared/
+COPY frontend/package.json ./frontend/
+COPY backend/package.json ./backend/
+COPY contracts/package.json ./contracts/
+
+RUN pnpm install --frozen-lockfile --filter @zerovault/shared --filter frontend...
+
+COPY shared ./shared
+COPY frontend ./frontend
+
 ARG NEXT_PUBLIC_ZEROVAULT_ADDRESS
 ARG NEXT_PUBLIC_RPC_URL
 ARG NEXT_PUBLIC_CHAIN_ID
@@ -25,8 +26,10 @@ ENV NEXT_PUBLIC_RPC_URL=${NEXT_PUBLIC_RPC_URL}
 ENV NEXT_PUBLIC_CHAIN_ID=${NEXT_PUBLIC_CHAIN_ID}
 ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 ENV NEXT_TELEMETRY_DISABLED=1
+ENV BUILD_STANDALONE=1
 
-RUN npm run build
+RUN pnpm --filter @zerovault/shared build
+RUN mkdir -p /app/frontend/public && pnpm --filter frontend build
 
 # ---------------------------------------------
 # Production runner image
@@ -39,17 +42,15 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
 
-RUN addgroup --system --gid 1001 nodejs
-RUN adduser --system --uid 1001 nextjs
+RUN addgroup --system --gid 1001 nodejs && \
+    adduser --system --uid 1001 nextjs
 
-COPY --from=builder /app/public ./public
-
-# Automatically leverage output traces to reduce image size
-COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
+COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /app/frontend/public ./frontend/public
+COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/static ./frontend/.next/static
 
 USER nextjs
 
 EXPOSE 3000
 
-CMD ["node", "server.js"]
+CMD ["node", "frontend/server.js"]

@@ -12,9 +12,7 @@ import {
   Lock,
   FileCode
 } from "lucide-react";
-import { BrowserProvider, Signer } from "ethers";
-import { SiweMessage } from "siwe";
-import { fetchApi } from "@/lib/api";
+import { signInWithEthereum } from "@/lib/siwe";
 import { useAuth } from "@/providers/AuthProvider";
 import { EXPECTED_NETWORK_NAME } from "@/lib/contracts";
 
@@ -27,67 +25,21 @@ export default function RegisterPage() {
   const [error, setError] = useState<string>("");
   const [isWeb3Loading, setIsWeb3Loading] = useState<boolean>(false);
 
-  const executeSiweRegistration = async (
-    signer: Signer,
-    walletAddress: string,
-    chainId: number
-  ) => {
-    // 1. Fetch secure nonce
-    const nonceRes = await fetchApi("/auth/nonce");
-    if (!nonceRes.ok) throw new Error("Failed to obtain secure authentication nonce.");
-    const nonce = await nonceRes.text();
-
-    // 2. Prepare SIWE message with role claim
-    const message = new SiweMessage({
-      domain: window.location.host,
-      address: walletAddress,
-      statement: `Register for ZeroVault Protocol as ${selectedRole}`,
-      uri: window.location.origin,
-      version: "1",
-      chainId,
-      nonce
-    });
-    const preparedMessage = message.prepareMessage();
-
-    // 3. Sign message in wallet
-    const signature = await signer.signMessage(preparedMessage);
-
-    // 4. Verify & Register on backend
-    const verifyRes = await fetchApi("/auth/verify-siwe", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: preparedMessage, signature, role: selectedRole })
-    });
-
-    const data = await verifyRes.json();
-    if (!verifyRes.ok) throw new Error(data.error || "Web3 registration failed.");
-
-    await refreshUser();
-    if (selectedRole === "RESEARCHER") {
-      router.push("/submit");
-    } else {
-      router.push("/listings");
-    }
-  };
-
   const handleWeb3Register = async () => {
-    if (typeof window === "undefined" || !window.ethereum) {
-      setError("Web3 wallet not detected. Please install MetaMask to register.");
-      return;
-    }
-
     setIsWeb3Loading(true);
     setError("");
 
     try {
-      const provider = new BrowserProvider(window.ethereum);
-      await provider.send("eth_requestAccounts", []);
-      const signer = await provider.getSigner();
-      const walletAddress = await signer.getAddress();
-      const network = await provider.getNetwork();
-      const chainId = Number(network.chainId);
-
-      await executeSiweRegistration(signer, walletAddress, chainId);
+      await signInWithEthereum({
+        role: selectedRole,
+        statement: `Register for ZeroVault Protocol as ${selectedRole}`,
+      });
+      await refreshUser();
+      if (selectedRole === "RESEARCHER") {
+        router.push("/submit");
+      } else {
+        router.push("/listings");
+      }
     } catch (err: unknown) {
       const errorObj = err as { code?: string | number; message?: string };
       if (errorObj?.code === "ACTION_REJECTED" || errorObj?.code === 4001) {

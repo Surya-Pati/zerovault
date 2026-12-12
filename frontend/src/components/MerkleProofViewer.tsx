@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import dynamic from "next/dynamic";
 import { 
   ShieldCheck, 
   CheckCircle2, 
@@ -23,11 +23,15 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { 
   hashLeaf, 
-  verifyProof, 
+  keccak256Hash,
   DisclosureClaim 
 } from "@/lib/crypto";
-import { keccak256 } from "ethers";
-import MerkleEvaluationInfoModal from "@/components/MerkleEvaluationInfoModal";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+
+const MerkleEvaluationInfoModal = dynamic(
+  () => import("@/components/MerkleEvaluationInfoModal"),
+  { ssr: false }
+);
 
 interface MerkleProofViewerProps {
   merkleRoot: string;
@@ -44,43 +48,50 @@ interface MerkleStepNode {
   resultingHash: string;
 }
 
+const DEFAULT_CLAIMS: DisclosureClaim[] = [
+  { key: "target", value: "nginx/1.24.0 (Linux x86_64)", salt: "0x1111111111111111111111111111111111111111111111111111111111111111" },
+  { key: "cwe", value: "CWE-787: Out-of-bounds Write", salt: "0x2222222222222222222222222222222222222222222222222222222222222222" },
+  { key: "severity", value: "CRITICAL (CVSS 9.8)", salt: "0x3333333333333333333333333333333333333333333333333333333333333333" },
+  { key: "vulnerability_type", value: "Remote Code Execution (RCE)", salt: "0x4444444444444444444444444444444444444444444444444444444444444444" },
+  { key: "affected_module", value: "ngx_http_parse_header_line", salt: "0x5555555555555555555555555555555555555555555555555555555555555555" },
+  { key: "prerequisites", value: "Unauthenticated HTTP/2 request", salt: "0x6666666666666666666666666666666666666666666666666666666666666666" },
+];
+
 export default function MerkleProofViewer({
   merkleRoot,
-  initialClaims = [
-    { key: "target", value: "nginx/1.24.0 (Linux x86_64)", salt: "0x1111111111111111111111111111111111111111111111111111111111111111" },
-    { key: "cwe", value: "CWE-787: Out-of-bounds Write", salt: "0x2222222222222222222222222222222222222222222222222222222222222222" },
-    { key: "severity", value: "CRITICAL (CVSS 9.8)", salt: "0x3333333333333333333333333333333333333333333333333333333333333333" },
-    { key: "vulnerability_type", value: "Remote Code Execution (RCE)", salt: "0x4444444444444444444444444444444444444444444444444444444444444444" },
-    { key: "affected_module", value: "ngx_http_parse_header_line", salt: "0x5555555555555555555555555555555555555555555555555555555555555555" },
-    { key: "prerequisites", value: "Unauthenticated HTTP/2 request", salt: "0x6666666666666666666666666666666666666666666666666666666666666666" },
-  ],
+  initialClaims = DEFAULT_CLAIMS,
   selectedInitialIndex = 0,
   onProofVerified,
 }: MerkleProofViewerProps) {
   const activeMerkleRoot = merkleRoot || "0x0000000000000000000000000000000000000000000000000000000000000000";
 
   const [selectedLeafIndex, setSelectedLeafIndex] = useState<number>(selectedInitialIndex);
+  const selectedLeafIndexRef = React.useRef<number>(selectedInitialIndex);
+  selectedLeafIndexRef.current = selectedLeafIndex;
   const [claimKey, setClaimKey] = useState<string>(initialClaims[0]?.key?.trim() || "");
   const [claimValue, setClaimValue] = useState<string>(initialClaims[0]?.value?.trim() || "");
   const [searchFilter, setSearchFilter] = useState<string>("");
   const [activeTab, setActiveTab] = useState<"ladder" | "raw" | "preimage">("ladder");
   const [proofInput, setProofInput] = useState<string>(
-    JSON.stringify((initialClaims[0] as any)?.proof || [], null, 2)
+    JSON.stringify(initialClaims[0]?.proof || [], null, 2)
   );
   const [showInfoModal, setShowInfoModal] = useState<boolean>(false);
 
   // Sync state when initialClaims or selectedInitialIndex prop changes
   useEffect(() => {
     if (initialClaims && initialClaims.length > 0) {
-      const idx = (selectedInitialIndex !== undefined && selectedInitialIndex < initialClaims.length)
-        ? selectedInitialIndex
-        : (selectedLeafIndex < initialClaims.length ? selectedLeafIndex : 0);
+      const idx =
+        selectedInitialIndex !== undefined && selectedInitialIndex < initialClaims.length
+          ? selectedInitialIndex
+          : selectedLeafIndexRef.current < initialClaims.length
+          ? selectedLeafIndexRef.current
+          : 0;
       setSelectedLeafIndex(idx);
       const leaf = initialClaims[idx];
       if (leaf) {
         setClaimKey(leaf.key?.trim() || "");
         setClaimValue(leaf.value?.trim() || "");
-        const proof = (leaf as any).proof || [];
+        const proof = leaf.proof || [];
         setProofInput(JSON.stringify(proof, null, 2));
         setVerificationResult({
           status: "IDLE",
@@ -102,7 +113,25 @@ export default function MerkleProofViewer({
     message: "Select a claim leaf and click 'Evaluate Cryptographic Proof' to test mathematical inclusion.",
   });
 
-  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const { copiedKey: copiedField, copy: handleCopy } = useCopyToClipboard();
+
+  const getSafeLeafHash = (key: string, value: string, salt?: string) => {
+    try {
+      if (!salt) return "(Missing salt)";
+      return hashLeaf(key.trim(), value.trim(), salt);
+    } catch {
+      return "(Invalid salt/leaf)";
+    }
+  };
+
+  const leafMetadata = useMemo(() => {
+    const hashes = initialClaims.map((claim) =>
+      getSafeLeafHash(claim.key || "", claim.value || "", claim.salt)
+    );
+    const indexMap = new Map<DisclosureClaim, number>();
+    initialClaims.forEach((claim, i) => indexMap.set(claim, i));
+    return { hashes, indexMap };
+  }, [initialClaims]);
 
   // Filtered claims for left explorer list
   const filteredClaims = useMemo(() => {
@@ -120,7 +149,7 @@ export default function MerkleProofViewer({
     if (leaf) {
       setClaimKey(leaf.key?.trim() || "");
       setClaimValue(leaf.value?.trim() || "");
-      const proof = (leaf as any).proof || [];
+      const proof = leaf.proof || [];
       setProofInput(JSON.stringify(proof, null, 2));
       setVerificationResult({
         status: "IDLE",
@@ -129,122 +158,105 @@ export default function MerkleProofViewer({
     }
   };
 
-  const handleCopy = (text: string, fieldId: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedField(fieldId);
-    setTimeout(() => setCopiedField(null), 2000);
-  };
-
-  const getSafeLeafHash = (key: string, value: string, salt?: string) => {
-    try {
-      if (!salt) return "(Missing salt)";
-      return hashLeaf(key.trim(), value.trim(), salt);
-    } catch {
-      return "(Invalid salt/leaf)";
-    }
-  };
-
   const currentComputedLeafHash = useMemo(() => {
-    return getSafeLeafHash(claimKey, claimValue, (initialClaims[selectedLeafIndex] as any)?.salt);
+    return getSafeLeafHash(claimKey, claimValue, initialClaims[selectedLeafIndex]?.salt);
   }, [claimKey, claimValue, initialClaims, selectedLeafIndex]);
 
-  // Perform cryptographic proof verification locally using Keccak-256
+  // Perform cryptographic proof verification in a single pass using Keccak-256
   const handleVerify = () => {
-    setVerificationResult({
-      status: "VERIFYING",
-      message: "Recomputing leaf Keccak-256 hash and traversing Merkle path...",
-    });
-
-    setTimeout(() => {
+    try {
+      let proofArray: string[] = [];
       try {
-        let proofArray: string[] = [];
-        try {
-          const trimmed = proofInput.trim();
-          if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-            proofArray = JSON.parse(trimmed);
-          } else {
-            proofArray = trimmed
-              .split(/[\n,]+/)
-              .map((s) => s.trim().replace(/['"]/g, ""))
-              .filter((s) => s.startsWith("0x"));
-          }
-        } catch {
-          throw new Error("Invalid proof array format. Expected JSON array of 32-byte hex strings.");
+        const trimmed = proofInput.trim();
+        if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+          proofArray = JSON.parse(trimmed);
+        } else {
+          proofArray = trimmed
+            .split(/[\n,]+/)
+            .map((s) => s.trim().replace(/['"]/g, ""))
+            .filter((s) => s.startsWith("0x"));
         }
-
-        // Calculate expected leaf hash
-        const currentLeaf = initialClaims[selectedLeafIndex];
-        const salt = (currentLeaf as any)?.salt;
-        const computedLeafHash = hashLeaf(claimKey.trim(), claimValue.trim(), salt);
-
-        // Verify cryptographic path via library
-        const isValid = verifyProof(activeMerkleRoot, computedLeafHash, proofArray);
-
-        // Compute step-by-step ladder nodes for interactive visualization
-        const steps: MerkleStepNode[] = [];
-        let currHash = computedLeafHash;
-
-        for (let i = 0; i < proofArray.length; i++) {
-          const sibling = proofArray[i];
-          const a = currHash.toLowerCase();
-          const b = sibling.toLowerCase();
-          const isCurrentLeft = a < b;
-          const left = isCurrentLeft ? a : b;
-          const right = isCurrentLeft ? b : a;
-          const combined = "0x" + left.slice(2) + right.slice(2);
-          const nextHash = keccak256(combined);
-
-          steps.push({
-            step: i + 1,
-            currentHash: currHash,
-            siblingHash: sibling,
-            isCurrentLeft,
-            resultingHash: nextHash,
-          });
-          currHash = nextHash;
-        }
-
-        const traceLog: string[] = [
-          `[Pre-Image Key]   : "${claimKey.trim()}"`,
-          `[Pre-Image Value] : "${claimValue.trim()}"`,
-          `[Pre-Image Salt]  : ${salt ? `"${salt}"` : "(none - legacy packed)"}`,
-          `[Computed Leaf]   : ${computedLeafHash}`,
-          `[Proof Depth]     : ${proofArray.length} sibling nodes`,
-          ...proofArray.map((node, i) => `  ├─ Level ${i + 1} Sibling: ${node.slice(0, 18)}...`),
-          `[Computed Root]   : ${currHash}`,
-          `[On-Chain Target] : ${activeMerkleRoot}`,
-          `[Attestation]     : ${isValid ? "MATCH - PROOF VERIFIED" : "MISMATCH - PROOF INVALID"}`
-        ];
-
-        setVerificationResult({
-          status: isValid ? "VALID" : "INVALID",
-          message: isValid
-            ? `Mathematical inclusion confirmed. Leaf #${selectedLeafIndex} is cryptographically rooted in on-chain state without exposing secret exploit payload.`
-            : `Proof verification failed. The computed tree root diverges from the committed on-chain root (${activeMerkleRoot.slice(0, 10)}...). Potential data tampering detected.`,
-          computedLeafHash,
-          computedRoot: currHash,
-          traceLog,
-          steps,
-        });
-
-        // Surface evaluation info and attestation dialog
-        setShowInfoModal(true);
-
-        if (onProofVerified) {
-          onProofVerified(isValid, selectedLeafIndex);
-        }
-      } catch (err: any) {
-        setVerificationResult({
-          status: "INVALID",
-          message: `Verification error: ${err.message}`,
-          traceLog: [`Error: ${err.message}`],
-        });
-        setShowInfoModal(true);
-        if (onProofVerified) {
-          onProofVerified(false, selectedLeafIndex);
-        }
+      } catch {
+        throw new Error("Invalid proof array format. Expected JSON array of 32-byte hex strings.");
       }
-    }, 250);
+
+      const currentLeaf = initialClaims[selectedLeafIndex];
+      const salt = currentLeaf?.salt;
+      const computedLeafHash = hashLeaf(claimKey.trim(), claimValue.trim(), salt);
+
+      const steps: MerkleStepNode[] = [];
+      let currHash = computedLeafHash;
+      let hasInvalidSibling = !/^0x[0-9a-fA-F]{64}$/.test(computedLeafHash);
+
+      for (let i = 0; i < proofArray.length; i++) {
+        const sibling = proofArray[i];
+        if (!/^0x[0-9a-fA-F]{64}$/.test(sibling)) {
+          hasInvalidSibling = true;
+          break;
+        }
+        const a = currHash.toLowerCase();
+        const b = sibling.toLowerCase();
+        const isCurrentLeft = a < b;
+        const left = isCurrentLeft ? a : b;
+        const right = isCurrentLeft ? b : a;
+        const combined = "0x" + left.slice(2) + right.slice(2);
+        const nextHash = keccak256Hash(combined);
+
+        steps.push({
+          step: i + 1,
+          currentHash: currHash,
+          siblingHash: sibling,
+          isCurrentLeft,
+          resultingHash: nextHash,
+        });
+        currHash = nextHash;
+      }
+
+      const isValid =
+        !hasInvalidSibling &&
+        /^0x[0-9a-fA-F]{64}$/.test(activeMerkleRoot) &&
+        currHash.toLowerCase() === activeMerkleRoot.toLowerCase();
+
+      const traceLog: string[] = [
+        `[Pre-Image Key]   : "${claimKey.trim()}"`,
+        `[Pre-Image Value] : "${claimValue.trim()}"`,
+        `[Pre-Image Salt]  : ${salt ? `"${salt}"` : "(none - legacy packed)"}`,
+        `[Computed Leaf]   : ${computedLeafHash}`,
+        `[Proof Depth]     : ${proofArray.length} sibling nodes`,
+        ...proofArray.map((node, i) => `  ├─ Level ${i + 1} Sibling: ${node.slice(0, 18)}...`),
+        `[Computed Root]   : ${currHash}`,
+        `[On-Chain Target] : ${activeMerkleRoot}`,
+        `[Attestation]     : ${isValid ? "MATCH - PROOF VERIFIED" : "MISMATCH - PROOF INVALID"}`
+      ];
+
+      setVerificationResult({
+        status: isValid ? "VALID" : "INVALID",
+        message: isValid
+          ? `Mathematical inclusion confirmed. Leaf #${selectedLeafIndex} is cryptographically rooted in on-chain state without exposing secret exploit payload.`
+          : `Proof verification failed. The computed tree root diverges from the committed on-chain root (${activeMerkleRoot.slice(0, 10)}...). Potential data tampering detected.`,
+        computedLeafHash,
+        computedRoot: currHash,
+        traceLog,
+        steps,
+      });
+
+      setShowInfoModal(true);
+
+      if (onProofVerified) {
+        onProofVerified(isValid, selectedLeafIndex);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Unknown verification error";
+      setVerificationResult({
+        status: "INVALID",
+        message: `Verification error: ${msg}`,
+        traceLog: [`Error: ${msg}`],
+      });
+      setShowInfoModal(true);
+      if (onProofVerified) {
+        onProofVerified(false, selectedLeafIndex);
+      }
+    }
   };
 
   return (
@@ -320,8 +332,8 @@ export default function MerkleProofViewer({
           {/* Scrollable Leaves List */}
           <div className="p-3 space-y-2 max-h-[500px] overflow-y-auto">
             {filteredClaims.map((claim, idx) => {
-              const originalIndex = initialClaims.indexOf(claim);
-              const leafHash = getSafeLeafHash(claim.key || "", claim.value || "", (claim as any)?.salt);
+              const originalIndex = leafMetadata.indexMap.get(claim) ?? idx;
+              const leafHash = leafMetadata.hashes[originalIndex] ?? "(Invalid salt/leaf)";
               const isSelected = selectedLeafIndex === originalIndex;
 
               return (
@@ -503,7 +515,7 @@ export default function MerkleProofViewer({
                     variant="ghost"
                     size="sm"
                     onClick={() => {
-                      const proof = (initialClaims[selectedLeafIndex] as any)?.proof || [];
+                      const proof = initialClaims[selectedLeafIndex]?.proof || [];
                       setProofInput(JSON.stringify(proof, null, 2));
                       setVerificationResult({ status: "IDLE", message: "Reset to canonical proof array." });
                     }}
@@ -554,7 +566,7 @@ export default function MerkleProofViewer({
                     Pre-Image Salt (Dictionary Protection):
                   </span>
                   <span className="text-[#94A3B8] font-mono text-[11px] break-all block">
-                    {(initialClaims[selectedLeafIndex] as any)?.salt || "(Legacy unpadded - No salt)"}
+                    {initialClaims[selectedLeafIndex]?.salt || "(Legacy unpadded - No salt)"}
                   </span>
                 </div>
               </div>
@@ -629,22 +641,16 @@ export default function MerkleProofViewer({
             </div>
 
             {/* Verification Result Feedback HUD */}
-            <AnimatePresence mode="wait">
-              {verificationResult.status !== "IDLE" && (
-                <motion.div
-                  key={verificationResult.status}
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.18 }}
-                  className={`p-4 rounded-xl border relative overflow-hidden ${
-                    verificationResult.status === "VALID"
-                      ? "bg-[#0A0C10] border-[#10B981]/50 text-[#F1F5F9]"
-                      : verificationResult.status === "INVALID"
-                      ? "bg-[#0A0C10] border-[#EF4444]/50 text-[#F1F5F9]"
-                      : "bg-[#0A0C10] border-[#1E2330] text-[#F1F5F9]"
-                  }`}
-                >
+            {verificationResult.status !== "IDLE" && (
+              <div
+                className={`p-4 rounded-xl border relative overflow-hidden transition-opacity duration-150 ${
+                  verificationResult.status === "VALID"
+                    ? "bg-[#0A0C10] border-[#10B981]/50 text-[#F1F5F9]"
+                    : verificationResult.status === "INVALID"
+                    ? "bg-[#0A0C10] border-[#EF4444]/50 text-[#F1F5F9]"
+                    : "bg-[#0A0C10] border-[#1E2330] text-[#F1F5F9]"
+                }`}
+              >
                   <div className="flex items-start gap-3">
                     <div className="mt-0.5 shrink-0">
                       {verificationResult.status === "VALID" && (
@@ -713,9 +719,8 @@ export default function MerkleProofViewer({
                       )}
                     </div>
                   </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
+                </div>
+            )}
 
           </div>
         </div>
@@ -727,7 +732,7 @@ export default function MerkleProofViewer({
         onClose={() => setShowInfoModal(false)}
         claimKey={claimKey}
         claimValue={claimValue}
-        salt={(initialClaims[selectedLeafIndex] as any)?.salt}
+        salt={initialClaims[selectedLeafIndex]?.salt}
         leafHash={currentComputedLeafHash}
         merkleRoot={activeMerkleRoot}
         computedRoot={verificationResult.computedRoot}

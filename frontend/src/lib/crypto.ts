@@ -20,4 +20,13 @@ export {
   decryptPayload,
   encryptECIES,
   decryptECIES,
+  ZEROVAULT_ABI,
+  ZERO_ADDRESS,
+  ensureHexPrefix,
+  stripHexPrefix,
+  normalizeHexKey,
+  computeKeyHash,
+  verifyKeyHash,
+  computeEscrowId,
+  formatWeiToEth,
 } from '@zerovault/shared';

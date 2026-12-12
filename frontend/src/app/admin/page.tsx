@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import Navigation from "@/components/Navigation";
 import {
   ShieldAlert,
@@ -23,7 +24,12 @@ import { useAuth } from "@/providers/AuthProvider";
 import AdminTelemetry from "@/components/admin/AdminTelemetry";
 import CircuitBreakerBanner from "@/components/admin/CircuitBreakerBanner";
 import BuyerKYCTable, { Buyer } from "@/components/admin/BuyerKYCTable";
-import EscrowOversightTable, { ListingSummary } from "@/components/admin/EscrowOversightTable";
+import type { ListingSummary } from "@/components/admin/EscrowOversightTable";
+
+const EscrowOversightTable = dynamic(
+  () => import("@/components/admin/EscrowOversightTable"),
+  { ssr: false }
+);
 
 type TabType = "buyers" | "escrows";
 
@@ -49,6 +55,13 @@ export default function AdminDashboard() {
   const [pauseLoading, setPauseLoading] = useState(false);
   const [pauseError, setPauseError] = useState<string | null>(null);
   const [connectedWallet, setConnectedWallet] = useState<string | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, []);
 
   const fetchBuyersList = useCallback(async () => {
     setLoadingBuyers(true);
@@ -86,12 +99,13 @@ export default function AdminDashboard() {
     getContractPausedState().then(setContractPaused).catch(() => {});
   }, [fetchBuyersList, fetchListingsList]);
 
-  // MetaMask Account Tracker with proper cleanup
+  // MetaMask Account Tracker with proper cleanup & admin auth gate
   useEffect(() => {
+    if (authLoading || user?.role !== "ADMIN") return;
     refreshAll();
 
-    if (typeof window !== "undefined" && (window as any).ethereum) {
-      const eth = (window as any).ethereum;
+    if (typeof window !== "undefined" && window.ethereum) {
+      const eth = window.ethereum;
 
       eth
         .request({ method: "eth_accounts" })
@@ -111,7 +125,7 @@ export default function AdminDashboard() {
         eth.removeListener?.("accountsChanged", handleAccountsChanged);
       };
     }
-  }, [refreshAll]);
+  }, [authLoading, user?.role, refreshAll]);
 
   const handleVerifyBuyer = async (buyerId: string, verify: boolean) => {
     setBuyerActionStates((prev) => ({
@@ -151,7 +165,8 @@ export default function AdminDashboard() {
         }
       }));
 
-      setTimeout(() => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => {
         fetchBuyersList();
       }, 2500);
     } catch (err: any) {

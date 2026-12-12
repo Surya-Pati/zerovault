@@ -1,4 +1,15 @@
+import crypto from 'crypto';
 import { test, expect } from '@playwright/test';
+
+function createTestAdminJwt(): string {
+  const b64 = (obj: object) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const header = b64({ alg: 'HS256', typ: 'JWT' });
+  const now = Math.floor(Date.now() / 1000);
+  const payload = b64({ userId: 'admin_id', role: 'ADMIN', iat: now, exp: now + 3600 });
+  const secret = process.env.JWT_SECRET || 'dev_insecure_jwt_secret_fallback_32chars';
+  const sig = crypto.createHmac('sha256', secret).update(`${header}.${payload}`).digest('base64url');
+  return `${header}.${payload}.${sig}`;
+}
 
 test.describe('Admin KYC Failure (Late Revert / Out of Gas)', () => {
   // Admin dashboard is a desktop-only surface; skip on mobile viewports
@@ -7,11 +18,11 @@ test.describe('Admin KYC Failure (Late Revert / Out of Gas)', () => {
   });
 
   test('UI correctly handles transaction failing after submission', async ({ page }) => {
-    // 1. Bypass the middleware by setting a dummy session cookie
+    // 1. Provide a valid signed admin session cookie
     await page.context().addCookies([
       {
         name: 'session',
-        value: 'dummy_token',
+        value: createTestAdminJwt(),
         domain: 'localhost',
         path: '/',
         httpOnly: true,
@@ -58,6 +69,7 @@ test.describe('Admin KYC Failure (Late Revert / Out of Gas)', () => {
 
     // Mock the Web3 window.ethereum provider to simulate late revert
     await page.addInitScript(() => {
+      const expectedChainHex = '0xaa36a7';
       // @ts-ignore
       window.ethereum = {
         isMetaMask: true,
@@ -66,7 +78,10 @@ test.describe('Admin KYC Failure (Late Revert / Out of Gas)', () => {
             return ['0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC'];
           }
           if (method === 'eth_chainId') {
-            return '0x7a69'; // 31337
+            return expectedChainHex;
+          }
+          if (method === 'eth_getCode') {
+            return '0x60806040';
           }
           if (method === 'eth_sendTransaction') {
             // Transaction submitted successfully! Returns a tx hash.
@@ -98,20 +113,20 @@ test.describe('Admin KYC Failure (Late Revert / Out of Gas)', () => {
     // Ensure we are logged in as admin and the mock buyer is visible
     await expect(page.getByText('Test Buyer')).toBeVisible();
 
-    // 4. Click Approve KYC
-    const approveBtn = page.getByRole('button', { name: /Approve KYC/i });
+    // 4. Click Authorize KYC
+    const approveBtn = page.getByRole('button', { name: /Authorize KYC/i });
     await expect(approveBtn).toBeVisible();
     await approveBtn.click();
 
-    // 5. The UI should catch the receipt.status === 0 and display the error
-    // 5. Check if the error state is activated.
-    const errorContainer = page.locator('p.text-red-400.font-mono');
+    // 5. The UI should catch the receipt.status === 0 and display the revert error banner
+    const errorContainer = page.locator('[class*="text-[#DC2626]"]').first();
     await expect(errorContainer).toBeVisible({ timeout: 5000 });
     const errorMessage = await errorContainer.textContent();
+    expect(errorMessage).toMatch(/reverted|failed|execution/i);
     console.log('Intercepted Error Message in UI:', errorMessage);
 
     // Verify it doesn't say success
-    await expect(page.getByText(/Transaction confirmed!/i)).not.toBeVisible();
+    await expect(page.getByText(/Successfully authorized KYC|Transaction confirmed!/i)).not.toBeVisible();
     
     // Verify the approve button returns to a clickable state (not stuck in loading)
     await expect(approveBtn).not.toBeDisabled();

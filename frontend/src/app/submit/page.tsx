@@ -56,17 +56,13 @@ export default function SubmitListingPage() {
     setFormData((prev) => ({ ...prev, [e.target.name]: e.target.value }));
   };
 
-  const addBlock = () => setBlocks([...blocks, { content: "", reveal: false }]);
-  const removeBlock = (index: number) => setBlocks(blocks.filter((_, i) => i !== index));
+  const addBlock = () => setBlocks((prev) => [...prev, { content: "", reveal: false }]);
+  const removeBlock = (index: number) => setBlocks((prev) => prev.filter((_, i) => i !== index));
   const updateBlock = (index: number, content: string) => {
-    const newBlocks = [...blocks];
-    newBlocks[index].content = content;
-    setBlocks(newBlocks);
+    setBlocks((prev) => prev.map((b, i) => (i === index ? { ...b, content } : b)));
   };
   const toggleReveal = (index: number) => {
-    const newBlocks = [...blocks];
-    newBlocks[index].reveal = !newBlocks[index].reveal;
-    setBlocks(newBlocks);
+    setBlocks((prev) => prev.map((b, i) => (i === index ? { ...b, reveal: !b.reveal } : b)));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -105,22 +101,28 @@ export default function SubmitListingPage() {
         claimsObj[`block_${idx}`] = block.content.trim();
       });
 
-      // 2. Generate Merkle Tree locally
+      // 2. Generate Merkle Tree locally (with per-leaf 256-bit salts)
       const merkleResult = createMerkleTree(claimsObj);
 
-      // 3. Prepare payload for client-side encryption
-      const rawPayload = JSON.stringify(claimsObj);
+      // 3. Embed canonical leaves + salts inside encrypted payload so buyers can verify every decrypted block against merkleRoot
+      const rawPayload = JSON.stringify({
+        claims: merkleResult.leaves,
+        values: claimsObj,
+      });
 
       // 4. Client-side AES-256-GCM encryption
       const encrypted = await encryptPayload(rawPayload);
       const keyHash = computeKeyHash(encrypted.key);
 
-      // 5. Build revealed claims with inclusion proofs
+      // 5. Build revealed claims with inclusion proofs using O(1) key->index lookup
+      const leafIndexByKey = new Map<string, number>();
+      merkleResult.leaves.forEach((l, idx) => leafIndexByKey.set(l.key, idx));
+
       const revealedClaimsArr: { key: string; value: string; proof: string[]; salt?: string; revealed?: boolean }[] = [];
-      
+
       ['title', 'category', 'severity'].forEach((metaKey) => {
-        const leafIndex = merkleResult.leaves.findIndex((l) => l.key === metaKey);
-        if (leafIndex !== -1) {
+        const leafIndex = leafIndexByKey.get(metaKey);
+        if (leafIndex !== undefined) {
           const inclusion = getInclusionProof(merkleResult, leafIndex);
           revealedClaimsArr.push({
             key: inclusion.claim.key,
@@ -135,8 +137,8 @@ export default function SubmitListingPage() {
       blocks.forEach((block, idx) => {
         if (block.reveal) {
           const key = `block_${idx}`;
-          const leafIndex = merkleResult.leaves.findIndex((l) => l.key === key);
-          if (leafIndex !== -1) {
+          const leafIndex = leafIndexByKey.get(key);
+          if (leafIndex !== undefined) {
             const inclusion = getInclusionProof(merkleResult, leafIndex);
             revealedClaimsArr.push({
               key: inclusion.claim.key,

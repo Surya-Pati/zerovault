@@ -1,27 +1,17 @@
 "use client";
 
-import React, { useState } from "react";
+import React from "react";
 import { Check, Copy, ExternalLink } from "lucide-react";
-import { DEFAULT_ZEROVAULT_ADDRESS, EXPECTED_NETWORK_NAME } from "@/lib/contracts";
+import { DEFAULT_ZEROVAULT_ADDRESS, EXPECTED_NETWORK_NAME, getExplorerAddressUrl } from "@/lib/contracts";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 
 interface AdminTelemetryProps {
   connectedWallet: string | null;
 }
 
 export default function AdminTelemetry({ connectedWallet }: AdminTelemetryProps) {
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const copyToClipboard = async (text: string, key: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      // Clipboard write failed or denied
-    }
-  };
-
-  const explorerUrl = `https://sepolia.etherscan.io/address/${DEFAULT_ZEROVAULT_ADDRESS}`;
+  const { copiedKey, copy: copyToClipboard } = useCopyToClipboard();
+  const explorerUrl = getExplorerAddressUrl(DEFAULT_ZEROVAULT_ADDRESS);
 
   return (
     <div className="rounded border border-[#232732] bg-[#14171E] p-4 font-mono text-xs">

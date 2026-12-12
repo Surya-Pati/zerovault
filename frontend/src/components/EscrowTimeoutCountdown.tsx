@@ -70,14 +70,6 @@ export default function EscrowTimeoutCountdown({
     };
   }, [merkleRoot]);
 
-  // 2. Client-side 1-second active ticker
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setTick((prev) => prev + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   // Compute exact cryptographic timeout state
   const isDeadMan = mode === "DEAD_MANS_SWITCH";
   const baseTimeout = isDeadMan ? config.commitTimeout : config.reclaimTimeout;
@@ -94,16 +86,45 @@ export default function EscrowTimeoutCountdown({
     currentTimestamp: Math.floor(Date.now() / 1000),
   });
 
-  // Notify parent component of state change
+  // 2. Client-side 1-second active ticker (keep running until canExecuteAction flips true after deadline)
+  const shouldTick =
+    !config.isPaused &&
+    effectiveStart > 0 &&
+    timeoutState.status !== "PAUSED" &&
+    (timeoutState.timeRemainingSeconds > 0 || !timeoutState.canExecuteAction);
+
+  useEffect(() => {
+    if (!shouldTick) return;
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setTick((prev) => prev + 1);
+    }, 1000);
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        setTick((prev) => prev + 1);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [shouldTick]);
+
+  // Notify parent component only on discrete phase/action transitions (not every 1s tick)
   useEffect(() => {
     if (onTimeoutStateChangeRef.current) {
       onTimeoutStateChangeRef.current(timeoutState);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    timeoutState.status, 
-    timeoutState.timeRemainingSeconds, 
-    timeoutState.canExecuteAction, 
-    timeoutState.isTimeoutReached
+    timeoutState.status,
+    timeoutState.canExecuteAction,
+    timeoutState.isTimeoutReached,
   ]);
 
   const title = isDeadMan 

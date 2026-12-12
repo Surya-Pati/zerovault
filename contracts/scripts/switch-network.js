@@ -14,8 +14,8 @@ const isSepolia = targetNetwork === 'sepolia';
 const config = isSepolia ? {
   name: 'Ethereum Sepolia',
   chainId: '11155111',
-  contractAddress: customAddress || '0x66AfE225958aF56E6fB99995897ED3EF17013185',
-  rpcUrl: 'https://eth-sepolia.g.alchemy.com/v2/alch_6Vg9aD0dEisSAvxZ4lUfn',
+  contractAddress: customAddress || process.env.SEPOLIA_CONTRACT_ADDRESS || '0x66AfE225958aF56E6fB99995897ED3EF17013185',
+  rpcUrl: process.env.SEPOLIA_RPC_URL || 'https://ethereum-sepolia-rpc.publicnode.com',
 } : {
   name: 'Hardhat Localhost (31337)',
   chainId: '31337',

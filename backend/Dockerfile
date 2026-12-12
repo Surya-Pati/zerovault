@@ -1,45 +1,50 @@
-# Production Dockerfile for ZeroVault Backend
+# Production Dockerfile for ZeroVault Backend (build context: monorepo root)
 FROM node:20-alpine AS builder
+
+RUN corepack enable
 
 WORKDIR /app
 
-# Copy package descriptors
-COPY package*.json ./
-COPY prisma ./prisma/
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+COPY shared/package.json ./shared/
+COPY backend/package.json ./backend/
+COPY contracts/package.json ./contracts/
+COPY frontend/package.json ./frontend/
 
-# Install dependencies including dev dependencies for build
-RUN npm ci
+RUN pnpm install --frozen-lockfile --filter @zerovault/shared --filter backend...
 
-# Generate Prisma Client
-RUN npx prisma generate
+COPY shared ./shared
+COPY backend/tsconfig.json ./backend/
+COPY backend/prisma ./backend/prisma/
+COPY backend/src ./backend/src/
 
-# Copy source code and config
-COPY tsconfig.json ./
-COPY src ./src
-
-# Build TypeScript to dist
-RUN npm run build
-
-# Remove development dependencies
-RUN npm prune --production
+RUN pnpm --filter @zerovault/shared build
+RUN pnpm --filter backend build
+RUN pnpm --filter backend --prod deploy /app/deploy
+RUN mkdir -p /app/deploy/prisma && cp -r /app/backend/prisma/* /app/deploy/prisma/ && \
+    /app/node_modules/.bin/prisma generate --schema=/app/deploy/prisma/schema.prisma
 
 # ---------------------------------------------
 # Runner stage
 # ---------------------------------------------
 FROM node:20-alpine AS runner
 
+RUN apk add --no-cache openssl
+
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3001
 
-# Copy production artifacts
-COPY --from=builder /app/package*.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/prisma ./prisma
+RUN addgroup --system --gid 1001 nodejs && \
+    adduser --system --uid 1001 zerovault
 
-# Create storage directories
-RUN mkdir -p storage/public storage/private
+COPY --from=builder --chown=zerovault:nodejs /app/deploy ./
+COPY --from=builder --chown=zerovault:nodejs /app/backend/dist ./dist
+
+RUN mkdir -p storage/public storage/private && \
+    chown -R zerovault:nodejs /app/storage
+
+USER zerovault
 
 EXPOSE 3001
 

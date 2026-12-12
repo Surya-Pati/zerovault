@@ -1,25 +1,32 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
+import { useParams } from "next/navigation";
 import Navigation from "@/components/Navigation";
 import { ArrowLeft, Check, Terminal as TerminalIcon, ShieldCheck, Share2 } from "lucide-react";
 import EscrowProgressStepper, { EscrowStage } from "@/components/EscrowProgressStepper";
-import MerkleProofModal from "@/components/MerkleProofModal";
-import { PayloadDecryptor } from "@/components/PayloadDecryptor";
-import { DisclosureClaim, RawDisclosureClaim, normalizePayload } from "@/lib/crypto";
+import { DisclosureClaim, RawDisclosureClaim, computeEscrowId, formatWeiToEth } from "@/lib/crypto";
 import { fetchApi } from "@/lib/api";
 import { fetchOnChainEscrow } from "@/lib/contracts";
 import { useAuth } from "@/providers/AuthProvider";
-import { formatEther } from "ethers";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+
+const MerkleProofModal = dynamic(() => import("@/components/MerkleProofModal"), { ssr: false });
+const PayloadDecryptor = dynamic(
+  () => import("@/components/PayloadDecryptor").then((mod) => mod.PayloadDecryptor),
+  { ssr: false }
+);
+
+const TERMINAL_STATES: ReadonlySet<string> = new Set(["SETTLED", "EXPIRED", "REFUNDED"]);
 
 function formatPriceEth(priceWei?: string | null): string {
   if (!priceWei) return "0";
   try {
-    return formatEther(BigInt(priceWei));
+    return formatWeiToEth(priceWei);
   } catch {
-    const num = Number(priceWei);
-    return isNaN(num) ? "0" : (num / 1e18).toString();
+    return "0";
   }
 }
 
@@ -42,15 +49,17 @@ interface ListingData {
   bounty_locked_at?: string;
 }
 
-export default function ListingDetailPage({ params }: { params: { id: string } }) {
-  const listingId = params.id;
+export default function ListingDetailPage() {
+  const params = useParams<{ id: string }>();
+  const listingId = params?.id || "";
   const { user } = useAuth();
 
   const [listing, setListing] = useState<ListingData | null>(null);
   const [currentStage, setCurrentStage] = useState<EscrowStage>("CREATED");
   const [loading, setLoading] = useState(true);
-  const [copiedLink, setCopiedLink] = useState(false);
-  const [copiedRoot, setCopiedRoot] = useState(false);
+  const { copiedKey, copy } = useCopyToClipboard();
+  const hasLoggedInitialLoadRef = useRef(false);
+  const isTerminalRef = useRef(false);
 
   // Modal State for Merkle Proof Inspection
   const [activeModalIndex, setActiveModalIndex] = useState<number>(0);
@@ -62,22 +71,37 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
   ]);
 
   const addLog = (msg: string) => {
-    setLogs((prev) => [msg, ...prev]);
+    setLogs((prev) => [msg, ...prev.slice(0, 49)]);
   };
 
   useEffect(() => {
+    hasLoggedInitialLoadRef.current = false;
+    isTerminalRef.current = false;
+    let interval: ReturnType<typeof setInterval> | null = null;
+    let isCancelled = false;
+
     async function loadListing() {
+      if (isCancelled || isTerminalRef.current) return;
       try {
         const res = await fetchApi(`/listings/${listingId}`);
         if (res.ok) {
           const data = await res.json();
           if (data.listing) {
             const l = data.listing;
+            const sellerAddr = l.seller?.wallet_address || l.seller_address;
+            let escrowLookupKey = l.escrow_id || l.merkle_root;
+            if (!l.escrow_id && l.merkle_root && sellerAddr && sellerAddr !== "0x...") {
+              try {
+                escrowLookupKey = computeEscrowId(sellerAddr, l.merkle_root);
+              } catch {
+                escrowLookupKey = l.merkle_root;
+              }
+            }
 
             // Reconcile on-chain escrow state with backend state
-            if (l.merkle_root) {
+            if (escrowLookupKey) {
               try {
-                const onChain = await fetchOnChainEscrow(l.merkle_root);
+                const onChain = await fetchOnChainEscrow(escrowLookupKey);
                 if (onChain && onChain.state >= 1) {
                   const stateMap: Record<number, EscrowStage> = {
                     1: "COMMITTED",
@@ -88,13 +112,6 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
                   };
                   const onChainStatus = stateMap[onChain.state];
                   if (onChainStatus) {
-                    if (l.status === "CREATED" && onChainStatus === "COMMITTED") {
-                      fetchApi(`/listings/${listingId}/commit`, {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ tx_hash_commit: "0x" }),
-                      }).catch(() => {});
-                    }
                     l.status = onChainStatus;
                   }
                 }
@@ -156,16 +173,25 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
                 const order = ["CREATED", "COMMITTED", "PROOF_VERIFIED", "BOUNTY_LOCKED", "SETTLED", "EXPIRED", "REFUNDED"];
                 const prevIdx = order.indexOf(prev);
                 const nextIdx = order.indexOf(l.status);
-                if (nextIdx < prevIdx && !["EXPIRED", "REFUNDED"].includes(l.status)) {
+                if (nextIdx < prevIdx && !TERMINAL_STATES.has(l.status)) {
                   return prev;
                 }
                 addLog(`[SYNC] Escrow state transition -> ${l.status}`);
-                return l.status as any;
+                return l.status as EscrowStage;
               }
               return prev;
             });
 
-            if (loading) {
+            if (l.status && TERMINAL_STATES.has(l.status)) {
+              isTerminalRef.current = true;
+              if (interval) {
+                clearInterval(interval);
+                interval = null;
+              }
+            }
+
+            if (!hasLoggedInitialLoadRef.current) {
+              hasLoggedInitialLoadRef.current = true;
               addLog(`[API] Listing details retrieved successfully`);
               addLog(`[STATE] Merkle Root: ${l.merkle_root.slice(0, 16)}...`);
               addLog(`[STATE] Current Status: ${l.status}`);
@@ -180,11 +206,14 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
     }
 
     loadListing();
-    const interval = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
+    interval = setInterval(() => {
+      if (isTerminalRef.current || (typeof document !== "undefined" && document.hidden)) return;
       loadListing();
     }, 4000);
-    return () => clearInterval(interval);
+    return () => {
+      isCancelled = true;
+      if (interval) clearInterval(interval);
+    };
   }, [listingId]);
 
   const handleStageChange = (newStage: EscrowStage) => {
@@ -202,22 +231,30 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
   };
 
   const handleDownloadPayload = async () => {
+    let url: string | null = null;
     try {
-      addLog(`[DOWNLOAD] Requesting decrypted vulnerability payload...`);
+      addLog(`[DOWNLOAD] Requesting encrypted vulnerability payload...`);
       const res = await fetchApi(`/listings/${listingId}/payload`);
       if (res.ok) {
         const blob = await res.blob();
-        const url = window.URL.createObjectURL(blob);
+        url = window.URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
         a.download = `zerovault-payload-${listingId.slice(0, 8)}.json`;
         document.body.appendChild(a);
         a.click();
         a.remove();
-        addLog(`[DOWNLOAD] Decrypted payload downloaded.`);
+        addLog(`[DOWNLOAD] Encrypted payload downloaded.`);
+      } else {
+        addLog(`[ERROR] Payload download rejected (HTTP ${res.status}).`);
       }
-    } catch (err: any) {
-      addLog(`[ERROR] Failed to download payload: ${err.message}`);
+    } catch (err: unknown) {
+      addLog(`[ERROR] Failed to download payload: ${err instanceof Error ? err.message : "Unknown error"}`);
+    } finally {
+      if (url) {
+        const objectUrl = url;
+        setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+      }
     }
   };
 
@@ -225,6 +262,18 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
     setActiveModalIndex(index);
     setIsProofModalOpen(true);
   };
+
+  // Map authentic disclosure claims preserving their canonical salts and sibling proofs without regenerating random salts.
+  const effectiveClaims: DisclosureClaim[] = useMemo(() => {
+    if (!listing?.claims || listing.claims.length === 0) return [];
+    return listing.claims.map((c: RawDisclosureClaim | DisclosureClaim) => ({
+      key: c.key || "",
+      value: c.value || "",
+      salt: c.salt || "",
+      proof: Array.isArray(c.proof) ? [...c.proof] : [],
+      revealed: c.revealed ?? true,
+    }));
+  }, [listing?.claims]);
 
   if (loading) {
     return (
@@ -250,24 +299,6 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
       </div>
     );
   }
-
-  // Map authentic disclosure claims preserving their canonical salts and sibling proofs.
-  // We avoid normalizePayload here because it generates random synthetic salts for un-salted claims,
-  // which would corrupt verification against the committed on-chain Merkle root.
-  const effectiveClaims: DisclosureClaim[] = (listing.claims && listing.claims.length > 0)
-    ? listing.claims.map((c: RawDisclosureClaim | DisclosureClaim) => ({
-        key: c.key || "",
-        value: c.value || "",
-        salt: c.salt || "",
-        proof: Array.isArray(c.proof) ? [...c.proof] : [],
-        revealed: c.revealed ?? true,
-      }))
-    : normalizePayload([
-        { key: "title", value: listing.title },
-        { key: "category", value: listing.category },
-        { key: "severity", value: listing.severity },
-        { key: "cve", value: "CVE-2026-ZERO" },
-      ]);
 
   return (
     <div className="min-h-screen bg-[#0C0E12] text-[#F0F2F5] flex flex-col">
@@ -299,15 +330,11 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
 
           <div className="flex items-center gap-3">
             <button
-              onClick={() => {
-                navigator.clipboard.writeText(window.location.href);
-                setCopiedLink(true);
-                setTimeout(() => setCopiedLink(false), 2000);
-              }}
+              onClick={() => copy(window.location.href, "link")}
               className="px-3 py-1 rounded border border-[#232732] bg-[#14171E] hover:border-[#3B4252] transition-colors text-[#848B98] hover:text-[#F0F2F5] flex items-center gap-1.5 text-[11px]"
             >
-              {copiedLink ? <Check className="w-3 h-3 text-[#16A34A]" /> : <Share2 className="w-3 h-3" />}
-              <span>{copiedLink ? "Link copied" : "Share"}</span>
+              {copiedKey === "link" ? <Check className="w-3 h-3 text-[#16A34A]" /> : <Share2 className="w-3 h-3" />}
+              <span>{copiedKey === "link" ? "Link copied" : "Share"}</span>
             </button>
           </div>
         </div>
@@ -335,16 +362,12 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
               <span>Target: {listing.vendor_profile ? `@${listing.vendor_profile}` : (listing.vendor_address && listing.vendor_address !== "0x...") ? `${listing.vendor_address.slice(0, 6)}...${listing.vendor_address.slice(-4)}` : "Open"}</span>
               <span>•</span>
               <button
-                onClick={() => {
-                  navigator.clipboard.writeText(listing.merkle_root);
-                  setCopiedRoot(true);
-                  setTimeout(() => setCopiedRoot(false), 2000);
-                }}
+                onClick={() => copy(listing.merkle_root, "root")}
                 className="hover:text-[#F0F2F5] transition-colors"
                 title="Click to copy on-chain Merkle Root"
               >
                 Root: <span className="text-[#9AA2B2]">{listing.merkle_root.slice(0, 16)}...</span>{" "}
-                <span className="text-[10px] underline">{copiedRoot ? "Copied" : "Copy"}</span>
+                <span className="text-[10px] underline">{copiedKey === "root" ? "Copied" : "Copy"}</span>
               </button>
             </div>
           </div>
@@ -416,7 +439,7 @@ export default function ListingDetailPage({ params }: { params: { id: string } }
                     </div>
 
                     <div className="flex items-center justify-between text-[11px] font-mono text-[#848B98] pt-1">
-                      <span>Inclusion Proof: {(claim as any).proof?.length || 0} nodes</span>
+                      <span>Inclusion Proof: {claim.proof?.length || 0} nodes</span>
                       <span className="text-[#16A34A] text-[10px]">Verified Leaf Structure</span>
                     </div>
                   </div>

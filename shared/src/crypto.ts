@@ -1,5 +1,5 @@
-import { webcrypto } from 'crypto';
-import { SigningKey, sha256, randomBytes } from 'ethers';
+import { SigningKey, sha256, randomBytes, getBytes } from 'ethers';
+import { ensureHexPrefix, stripHexPrefix } from './constants';
 
 export interface EncryptResult {
   ciphertext: string; // Base64 encoded ciphertext (including GCM tag)
@@ -13,8 +13,13 @@ export interface DecryptParams {
   key: string;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+const HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const BASE64_CHUNK_SIZE = 8192;
+
 /**
- * Retrieves standard Web Crypto object compatible with Browsers, Node 19+, and test runners.
+ * Retrieves standard Web Crypto object compatible with Browsers and Node 19+.
  */
 export function getWebCrypto(): Crypto {
   if (typeof window !== 'undefined' && window.crypto && window.crypto.subtle) {
@@ -23,27 +28,27 @@ export function getWebCrypto(): Crypto {
   if (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle) {
     return globalThis.crypto as Crypto;
   }
-  if (webcrypto) {
-    return webcrypto as unknown as Crypto;
-  }
   throw new Error('Web Crypto API is not available in this environment');
 }
 
 export function bufferToBase64(buffer: ArrayBuffer | Uint8Array): string {
-  const bytes = new Uint8Array(buffer);
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64');
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const nodeBuffer = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+  if (nodeBuffer) {
+    return nodeBuffer.from(bytes).toString('base64');
   }
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += BASE64_CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(i + BASE64_CHUNK_SIZE, bytes.byteLength));
+    chunks.push(String.fromCharCode(...slice));
   }
-  return btoa(binary);
+  return btoa(chunks.join(''));
 }
 
 export function base64ToBuffer(base64: string): ArrayBuffer {
-  if (typeof Buffer !== 'undefined') {
-    const buf = Buffer.from(base64, 'base64');
+  const nodeBuffer = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+  if (nodeBuffer) {
+    const buf = nodeBuffer.from(base64, 'base64');
     return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
   }
   const binary = atob(base64);
@@ -55,16 +60,22 @@ export function base64ToBuffer(base64: string): ArrayBuffer {
 }
 
 export function bufferToHex(buffer: ArrayBuffer | Uint8Array): string {
-  const bytes = new Uint8Array(buffer);
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const nodeBuffer = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+  if (nodeBuffer) {
+    return nodeBuffer.from(bytes).toString('hex');
+  }
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += HEX_LUT[bytes[i]];
+  }
+  return out;
 }
 
 export function hexToBuffer(hex: string): ArrayBuffer {
-  const cleanHex = hex.startsWith('0x') ? hex.slice(2) : hex;
-  if (cleanHex.length % 2 !== 0) {
-    throw new Error('Invalid hex string length');
+  const cleanHex = stripHexPrefix(hex);
+  if (cleanHex.length === 0 || cleanHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(cleanHex)) {
+    throw new Error('Invalid hex string format or length');
   }
   const bytes = new Uint8Array(cleanHex.length / 2);
   for (let i = 0; i < cleanHex.length; i += 2) {
@@ -137,7 +148,7 @@ export async function encryptPayload(
     keyObj = await generateAESKey();
     rawKeyHex = await exportRawKey(keyObj, 'hex');
   } else if (typeof providedKey === 'string') {
-    const cleanKey = providedKey.startsWith('0x') ? providedKey.slice(2) : providedKey;
+    const cleanKey = stripHexPrefix(providedKey);
     rawKeyHex = cleanKey;
     keyObj = await importRawKey(cleanKey);
   } else {
@@ -149,8 +160,7 @@ export async function encryptPayload(
   const ivArray = new Uint8Array(12);
   cryptoObj.getRandomValues(ivArray);
 
-  const encoder = new TextEncoder();
-  const data = encoder.encode(plaintext);
+  const data = TEXT_ENCODER.encode(plaintext);
 
   const ciphertextBuffer = await cryptoObj.subtle.encrypt(
     {
@@ -196,8 +206,7 @@ export async function decryptPayload(params: DecryptParams): Promise<string> {
     ciphertextBuffer
   );
 
-  const decoder = new TextDecoder();
-  return decoder.decode(decryptedBuffer);
+  return TEXT_DECODER.decode(decryptedBuffer);
 }
 
 /**
@@ -218,13 +227,8 @@ export async function decryptPayload(params: DecryptParams): Promise<string> {
  */
 export async function encryptECIES(buyerPublicKeyHex: string, rawAesKeyHex: string): Promise<string> {
   const cryptoObj = getWebCrypto();
-  const cleanPubKey = buyerPublicKeyHex.trim().startsWith('0x')
-    ? buyerPublicKeyHex.trim()
-    : `0x${buyerPublicKeyHex.trim()}`;
-
-  const cleanAesKey = rawAesKeyHex.trim().startsWith('0x')
-    ? rawAesKeyHex.trim().slice(2)
-    : rawAesKeyHex.trim();
+  const cleanPubKey = ensureHexPrefix(buyerPublicKeyHex);
+  const cleanAesKey = stripHexPrefix(rawAesKeyHex);
 
   if (!/^[0-9a-fA-F]{64}$/.test(cleanAesKey)) {
     throw new Error('Invalid rawAesKeyHex: must be a 32-byte hex string (64 characters)');
@@ -236,8 +240,7 @@ export async function encryptECIES(buyerPublicKeyHex: string, rawAesKeyHex: stri
 
   // 2. ECDH Shared Secret
   const sharedPoint = ephemeralKey.computeSharedSecret(cleanPubKey);
-  const derivedKeyHex = sha256(sharedPoint).slice(2);
-  const derivedKeyBuffer = hexToBuffer(derivedKeyHex);
+  const derivedKeyBytes = getBytes(sha256(sharedPoint));
 
   // 3. AES-256-GCM Encryption
   const ivArray = new Uint8Array(12);
@@ -245,7 +248,7 @@ export async function encryptECIES(buyerPublicKeyHex: string, rawAesKeyHex: stri
 
   const keyObj = await cryptoObj.subtle.importKey(
     'raw',
-    derivedKeyBuffer,
+    derivedKeyBytes as BufferSource,
     { name: 'AES-GCM' },
     false,
     ['encrypt']
@@ -281,13 +284,8 @@ export async function decryptECIES(
   serializedPayloadHex: string
 ): Promise<string> {
   const cryptoObj = getWebCrypto();
-  const cleanPrivKey = buyerPrivateKeyHex.trim().startsWith('0x')
-    ? buyerPrivateKeyHex.trim()
-    : `0x${buyerPrivateKeyHex.trim()}`;
-
-  const cleanPayload = serializedPayloadHex.trim().startsWith('0x')
-    ? serializedPayloadHex.trim().slice(2)
-    : serializedPayloadHex.trim();
+  const cleanPrivKey = ensureHexPrefix(buyerPrivateKeyHex);
+  const cleanPayload = stripHexPrefix(serializedPayloadHex);
 
   // Payload must be at least 33B (pubkey) + 12B (iv) + 16B (auth tag) = 61 bytes = 122 hex chars
   if (cleanPayload.length < 122 || cleanPayload.length % 2 !== 0) {
@@ -304,13 +302,12 @@ export async function decryptECIES(
   // 1. ECDH Shared Secret
   const buyerKey = new SigningKey(cleanPrivKey);
   const sharedPoint = buyerKey.computeSharedSecret(ephemeralPubKeyHex);
-  const derivedKeyHex = sha256(sharedPoint).slice(2);
-  const derivedKeyBuffer = hexToBuffer(derivedKeyHex);
+  const derivedKeyBytes = getBytes(sha256(sharedPoint));
 
   // 2. AES-256-GCM Decryption
   const keyObj = await cryptoObj.subtle.importKey(
     'raw',
-    derivedKeyBuffer,
+    derivedKeyBytes as BufferSource,
     { name: 'AES-GCM' },
     false,
     ['decrypt']

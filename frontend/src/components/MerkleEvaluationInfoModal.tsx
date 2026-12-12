@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { DEFAULT_ZEROVAULT_ADDRESS } from "@/lib/contracts";
+import { DEFAULT_ZEROVAULT_ADDRESS, getExplorerAddressUrl } from "@/lib/contracts";
 
 export interface MerkleEvaluationInfoModalProps {
   isOpen: boolean;
@@ -388,7 +388,7 @@ export default function MerkleEvaluationInfoModal({
               <div className="flex items-center justify-between">
                 <span className="text-[#848B98]">Escrow Contract:</span>
                 <a
-                  href={`https://sepolia.etherscan.io/address/${contractAddress}`}
+                  href={getExplorerAddressUrl(contractAddress)}
                   target="_blank"
                   rel="noreferrer"
                   className="text-[#10B981] hover:underline flex items-center gap-1"

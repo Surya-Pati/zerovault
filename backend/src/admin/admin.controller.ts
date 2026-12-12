@@ -17,6 +17,7 @@ export const updateBuyerKYC = async (req: Request, res: Response) => {
   try {
     const buyer = await prisma.user.findUnique({
       where: { id },
+      select: { id: true, role: true },
     });
 
     if (!buyer || buyer.role !== 'BUYER') {
@@ -34,6 +35,19 @@ export const updateBuyerKYC = async (req: Request, res: Response) => {
         role: true,
       },
     });
+
+    if (prisma.auditLog?.create) {
+      await prisma.auditLog
+        .create({
+          data: {
+            admin_id: user.id,
+            action: status ? 'KYC_APPROVED' : 'KYC_REVOKED',
+            target_id: updated.id,
+            details: { wallet_address: updated.wallet_address, status },
+          },
+        })
+        .catch(() => {});
+    }
 
     console.log(`[Admin] KYC status for ${updated.profile_name} (${updated.wallet_address}) updated to ${status}`);
     return res.json({ success: true, buyer: updated });

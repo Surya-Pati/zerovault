@@ -1,6 +1,8 @@
 "use client";
 
 import React, { useState, useMemo } from "react";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { getExplorerAddressUrl } from "@/lib/contracts";
 import {
   Users,
   Search,
@@ -38,17 +40,7 @@ export default function BuyerKYCTable({
 }: BuyerKYCTableProps) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"ALL" | "VERIFIED" | "PENDING">("ALL");
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const copyAddress = async (address: string, id: string) => {
-    try {
-      await navigator.clipboard.writeText(address);
-      setCopiedKey(id);
-      setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      // Clipboard write failed or denied
-    }
-  };
+  const { copiedKey, copy: copyAddress } = useCopyToClipboard();
 
   const filteredBuyers = useMemo(() => {
     return buyers.filter((b) => {
@@ -171,10 +163,10 @@ export default function BuyerKYCTable({
                           )}
                         </button>
                         <a
-                          href={`https://sepolia.etherscan.io/address/${buyer.wallet_address}`}
+                          href={getExplorerAddressUrl(buyer.wallet_address)}
                           target="_blank"
                           rel="noopener noreferrer"
-                          title="View on Sepolia Etherscan"
+                          title="View wallet on block explorer"
                           className="text-[#848B98] hover:text-[#2563EB] transition-colors shrink-0"
                         >
                           <ExternalLink className="w-3 h-3" />

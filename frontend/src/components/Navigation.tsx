@@ -1,22 +1,22 @@
 "use client";
 
-import React, { useState } from "react";
+import React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useAuth } from "@/providers/AuthProvider";
 import { EXPECTED_NETWORK_NAME } from "@/lib/contracts";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
+import { truncateAddress } from "@/lib/utils";
 import { Shield, Copy, Check, LogOut } from "lucide-react";
 
 export default function Navigation() {
   const pathname = usePathname();
   const { user, logout } = useAuth();
-  const [copied, setCopied] = useState(false);
+  const { isCopied: copied, copy } = useCopyToClipboard();
 
   const copyAddress = () => {
     if (!user?.wallet_address) return;
-    navigator.clipboard.writeText(user.wallet_address);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    copy(user.wallet_address, "wallet");
   };
 
   const navLinks = [
@@ -45,7 +45,7 @@ export default function Navigation() {
               ZEROVAULT
             </span>
             <span className="text-[10px] font-mono text-[#848B98] border border-[#232732] px-1.5 py-0.5 rounded bg-[#14171E]">
-              v1.0
+              v2.0
             </span>
           </Link>
 
@@ -90,7 +90,7 @@ export default function Navigation() {
                 <span className="text-[11px] text-[#9AA2B2]">|</span>
                 <span className="text-[11px]">
                   {user.wallet_address
-                    ? `${user.wallet_address.slice(0, 6)}...${user.wallet_address.slice(-4)}`
+                    ? truncateAddress(user.wallet_address)
                     : user.profile_name || "Connected"}
                 </span>
                 {copied ? (

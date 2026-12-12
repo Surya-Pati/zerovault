@@ -3,7 +3,6 @@ import {
   decryptPayload,
   generateAESKey,
   exportRawKey,
-  importRawKey,
   bufferToHex,
   hexToBuffer,
   bufferToBase64,
@@ -11,6 +10,14 @@ import {
   encryptECIES,
   decryptECIES,
 } from './crypto';
+import {
+  computeKeyHash,
+  verifyKeyHash,
+  computeEscrowId,
+  formatWeiToEth,
+  ensureHexPrefix,
+  stripHexPrefix,
+} from './constants';
 import { Wallet, SigningKey } from 'ethers';
 
 describe('Web Crypto Payload Encryption & Decryption Module (AES-256-GCM)', () => {
@@ -169,6 +176,42 @@ describe('Web Crypto Payload Encryption & Decryption Module (AES-256-GCM)', () =
     test('rejects invalid rawAesKey that is not 32 bytes hex', async () => {
       const buyer = Wallet.createRandom();
       await expect(encryptECIES(buyer.publicKey, '1234')).rejects.toThrow('Invalid rawAesKeyHex');
+    });
+
+    test('hexToBuffer rejects non-hex characters and empty inputs', () => {
+      expect(() => hexToBuffer('zzzz')).toThrow('Invalid hex string');
+      expect(() => hexToBuffer('0x123')).toThrow('Invalid hex string');
+      expect(() => hexToBuffer('')).toThrow('Invalid hex string');
+    });
+  });
+
+  describe('Shared Protocol Constants & Helpers', () => {
+    test('normalizes hex prefixes and verifies key hashes consistently', () => {
+      const rawKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      expect(ensureHexPrefix(rawKey)).toBe(`0x${rawKey}`);
+      expect(stripHexPrefix(`0x${rawKey}`)).toBe(rawKey);
+
+      const hash = computeKeyHash(`0x${rawKey}`);
+      expect(verifyKeyHash(rawKey, hash)).toBe(true);
+      expect(verifyKeyHash('f'.repeat(64), hash)).toBe(false);
+
+      const utf8Hash = computeKeyHash('my-passphrase');
+      expect(verifyKeyHash('my-passphrase', utf8Hash)).toBe(true);
+    });
+
+    test('computeEscrowId deterministically binds seller address and merkleRoot', () => {
+      const root = '0x' + 'aa'.repeat(32);
+      const seller1 = '0x1111111111111111111111111111111111111111';
+      const seller2 = '0x2222222222222222222222222222222222222222';
+      expect(computeEscrowId(seller1, root)).toBe(computeEscrowId(seller1.toUpperCase(), root));
+      expect(computeEscrowId(seller1, root)).not.toBe(computeEscrowId(seller2, root));
+    });
+
+    test('formatWeiToEth formats integer and fractional wei without ethers', () => {
+      expect(formatWeiToEth('1000000000000000')).toBe('0.001');
+      expect(formatWeiToEth('1000000000000000', 2)).toBe('0.001');
+      expect(formatWeiToEth('1500000000000000000', 2)).toBe('1.50');
+      expect(formatWeiToEth(null)).toBe('0');
     });
   });
 });

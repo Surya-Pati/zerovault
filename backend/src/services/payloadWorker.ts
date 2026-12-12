@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
 import { ListingStatus } from '@prisma/client';
-import { Contract, Provider } from 'ethers';
 import prisma from '../prisma';
 
 // Configurable storage paths
@@ -12,10 +11,9 @@ export const PRIVATE_STORAGE_DIR =
 
 export interface PayloadWorkerOptions {
   intervalMs?: number;
-  provider?: Provider;
-  contractAddress?: string;
-  contractAbi?: any[];
 }
+
+const inFlightMigrations = new Map<string, Promise<boolean>>();
 
 /**
  * Ensures public and private storage directories exist.
@@ -29,19 +27,33 @@ export function ensureStorageDirectories(): void {
   }
 }
 
-/**
- * Moves an encrypted payload file from public storage to private storage
- * for a given settled listing, and deletes the public copy.
- *
- * @param listingId ID of the settled listing
- * @returns boolean indicating whether a migration occurred
- */
-export async function migratePayload(listingId: string): Promise<boolean> {
+async function fileExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(targetPath, fs.constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface MigratableListing {
+  id: string;
+  status: ListingStatus;
+  encrypted_payload_uri: string | null;
+}
+
+async function performMigratePayload(
+  listingId: string,
+  preloadedListing?: MigratableListing
+): Promise<boolean> {
   ensureStorageDirectories();
 
-  const listing = await prisma.vulnerabilityListing.findUnique({
-    where: { id: listingId },
-  });
+  const listing =
+    preloadedListing ??
+    (await prisma.vulnerabilityListing.findUnique({
+      where: { id: listingId },
+      select: { id: true, status: true, encrypted_payload_uri: true },
+    }));
 
   if (!listing) {
     console.warn(`[PayloadWorker] Listing ${listingId} not found`);
@@ -49,11 +61,12 @@ export async function migratePayload(listingId: string): Promise<boolean> {
   }
 
   if (listing.status !== ListingStatus.SETTLED) {
-    console.log(`[PayloadWorker] Listing ${listingId} is not SETTLED (current status: ${listing.status}). Skipping migration.`);
+    console.log(
+      `[PayloadWorker] Listing ${listingId} is not SETTLED (current status: ${listing.status}). Skipping migration.`
+    );
     return false;
   }
 
-  // Determine source file location
   let sourcePath: string | null = null;
   let filename = `${listingId}.enc`;
 
@@ -62,77 +75,101 @@ export async function migratePayload(listingId: string): Promise<boolean> {
     const baseName = path.basename(rawUri);
     filename = baseName;
 
-    if (fs.existsSync(rawUri)) {
+    if (await fileExists(rawUri)) {
       sourcePath = rawUri;
     } else {
       const candidatePublicPath = path.join(PUBLIC_STORAGE_DIR, baseName);
-      if (fs.existsSync(candidatePublicPath)) {
+      if (await fileExists(candidatePublicPath)) {
         sourcePath = candidatePublicPath;
       }
     }
   } else {
     const candidatePublicPath = path.join(PUBLIC_STORAGE_DIR, filename);
-    if (fs.existsSync(candidatePublicPath)) {
+    if (await fileExists(candidatePublicPath)) {
       sourcePath = candidatePublicPath;
     }
   }
 
-  // Also check default public path by listing ID if source not found yet
   if (!sourcePath) {
     const fallbackPath = path.join(PUBLIC_STORAGE_DIR, `${listingId}.enc`);
-    if (fs.existsSync(fallbackPath)) {
+    if (await fileExists(fallbackPath)) {
       sourcePath = fallbackPath;
       filename = `${listingId}.enc`;
     }
   }
 
-  // Target private destination path
   const targetPath = path.join(PRIVATE_STORAGE_DIR, filename);
 
-  // If source file is already in private storage and not in public storage, check if already migrated
   if (!sourcePath) {
-    if (fs.existsSync(targetPath)) {
+    if (await fileExists(targetPath)) {
       return true;
     }
     return false;
   }
 
-  // Move file from public to private storage
+  const resolvedSource = path.resolve(sourcePath);
+  const resolvedTarget = path.resolve(targetPath);
+
+  if (resolvedSource === resolvedTarget) {
+    return true;
+  }
+
+  const tempTargetPath = path.join(
+    PRIVATE_STORAGE_DIR,
+    `.tmp-${filename}-${process.pid}-${Date.now()}`
+  );
+
   try {
-    const resolvedSource = path.resolve(sourcePath);
-    const resolvedTarget = path.resolve(targetPath);
-    
-    // If it's already in the target location, we're done
-    if (resolvedSource === resolvedTarget) {
-      return true;
-    }
+    // Atomic write-then-rename prevents partial reads or concurrent truncation
+    await fs.promises.copyFile(sourcePath, tempTargetPath);
+    await fs.promises.rename(tempTargetPath, targetPath);
 
-    await fs.promises.copyFile(sourcePath, targetPath);
-
-    // Delete public copy
-    if (fs.existsSync(sourcePath)) {
+    if (await fileExists(sourcePath)) {
       await fs.promises.unlink(sourcePath);
     }
 
-    // Update database record to point to private path
     const relativePrivateUri = path.join('storage/private', filename).replace(/\\/g, '/');
     await prisma.vulnerabilityListing.update({
       where: { id: listingId },
       data: {
         encrypted_payload_uri: relativePrivateUri,
+        payload_migrated: true,
       },
     });
 
-    console.log(`[PayloadWorker] Successfully migrated payload for listing ${listingId} to ${targetPath} and deleted public copy.`);
+    console.log(
+      `[PayloadWorker] Successfully migrated payload for listing ${listingId} to ${targetPath} and deleted public copy.`
+    );
     return true;
   } catch (err) {
+    await fs.promises.unlink(tempTargetPath).catch(() => {});
     console.error(`[PayloadWorker] Error migrating payload for listing ${listingId}:`, err);
     throw err;
   }
 }
 
 /**
- * Sweeps all SETTLED listings and moves any remaining public payload files to private storage.
+ * Moves an encrypted payload file from public storage to private storage
+ * for a given settled listing with per-listing concurrency deduplication.
+ */
+export async function migratePayload(
+  listingId: string,
+  preloadedListing?: MigratableListing
+): Promise<boolean> {
+  const existing = inFlightMigrations.get(listingId);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = performMigratePayload(listingId, preloadedListing).finally(() => {
+    inFlightMigrations.delete(listingId);
+  });
+  inFlightMigrations.set(listingId, promise);
+  return promise;
+}
+
+/**
+ * Sweeps unmigrated SETTLED listings (bounded batch) and moves public payloads to private storage.
  */
 export async function processSettledListings(): Promise<number> {
   ensureStorageDirectories();
@@ -140,13 +177,20 @@ export async function processSettledListings(): Promise<number> {
   const settledListings = await prisma.vulnerabilityListing.findMany({
     where: {
       status: ListingStatus.SETTLED,
+      payload_migrated: false,
     },
+    select: {
+      id: true,
+      status: true,
+      encrypted_payload_uri: true,
+    },
+    take: 50,
   });
 
   let count = 0;
   for (const listing of settledListings) {
     try {
-      const migrated = await migratePayload(listing.id);
+      const migrated = await migratePayload(listing.id, listing);
       if (migrated) count++;
     } catch (err) {
       console.error(`[PayloadWorker] Failed processing listing ${listing.id}:`, err);
@@ -157,71 +201,34 @@ export async function processSettledListings(): Promise<number> {
 }
 
 /**
- * Starts the background payload migration worker.
- * Listens for smart contract SettlementConfirmed events and periodically sweeps DB for SETTLED listings.
+ * Starts the background payload migration fallback sweep worker.
  */
 export function startPayloadWorker(options?: PayloadWorkerOptions) {
   ensureStorageDirectories();
 
-  const intervalMs = options?.intervalMs ?? 10000; // default 10 seconds
-  console.log(`[PayloadWorker] Starting background payload migration worker (interval: ${intervalMs}ms)...`);
+  const intervalMs = options?.intervalMs ?? 30000;
+  let isSweeping = false;
 
-  // Run initial sweep
-  processSettledListings().catch((err) => {
-    console.error('[PayloadWorker] Initial sweep error:', err);
-  });
-
-  // Set up periodic interval timer
-  const timer = setInterval(() => {
-    processSettledListings().catch((err) => {
-      console.error('[PayloadWorker] Periodic sweep error:', err);
-    });
-  }, intervalMs);
-
-  let contractListener: Contract | null = null;
-
-  // If provider & contractAddress supplied, listen for SettlementConfirmed event
-  if (options?.provider && options?.contractAddress && options?.contractAbi) {
+  const runSweep = async () => {
+    if (isSweeping) return;
+    isSweeping = true;
     try {
-      contractListener = new Contract(options.contractAddress, options.contractAbi, options.provider);
-      console.log(`[PayloadWorker] Listening for SettlementConfirmed events on contract ${options.contractAddress}`);
-
-      contractListener.on('SettlementConfirmed', async (merkleRoot: string, keyHash: string) => {
-        console.log(`[PayloadWorker] Contract Event SettlementConfirmed received for merkleRoot: ${merkleRoot}`);
-        try {
-          // Find listing matching merkle root
-          const listing = await prisma.vulnerabilityListing.findFirst({
-            where: { merkle_root: merkleRoot },
-          });
-
-          if (listing) {
-            // Update listing status if needed
-            if (listing.status !== ListingStatus.SETTLED) {
-              await prisma.vulnerabilityListing.update({
-                where: { id: listing.id },
-                data: { status: ListingStatus.SETTLED },
-              });
-            }
-            // Execute immediate migration within 5 minutes requirement
-            await migratePayload(listing.id);
-          } else {
-            console.warn(`[PayloadWorker] No listing found for merkleRoot ${merkleRoot}`);
-          }
-        } catch (err) {
-          console.error(`[PayloadWorker] Error handling SettlementConfirmed event:`, err);
-        }
-      });
+      await processSettledListings();
     } catch (err) {
-      console.error('[PayloadWorker] Failed to attach contract event listener:', err);
+      console.error('[PayloadWorker] Sweep error:', err);
+    } finally {
+      isSweeping = false;
     }
-  }
+  };
+
+  console.log(`[PayloadWorker] Starting background payload migration worker (interval: ${intervalMs}ms)...`);
+  runSweep();
+
+  const timer = setInterval(runSweep, intervalMs);
 
   return {
     stop: () => {
       clearInterval(timer);
-      if (contractListener) {
-        contractListener.removeAllListeners();
-      }
       console.log('[PayloadWorker] Worker stopped.');
     },
   };

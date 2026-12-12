@@ -1,9 +1,9 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState } from 'react';
-import { fetchApi } from '@/lib/api';
+import React, { createContext, useContext, useEffect, useState, useCallback, useMemo } from "react";
+import { fetchApi, clearCachedCsrfToken } from "@/lib/api";
 
-type Role = 'RESEARCHER' | 'BUYER' | 'ADMIN';
+type Role = "RESEARCHER" | "BUYER" | "ADMIN";
 
 export interface User {
   id: string;
@@ -29,20 +29,26 @@ const AuthContext = createContext<AuthContextType>({
 
 export const useAuth = () => useContext(AuthContext);
 
-export function AuthProvider({ children, hasSession }: { children: React.ReactNode, hasSession?: boolean }) {
+export function AuthProvider({
+  children,
+  hasSession,
+}: {
+  children: React.ReactNode;
+  hasSession?: boolean;
+}) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const refreshUser = async () => {
-    // Only attempt to fetch if we have reason to believe a session exists
-    const hasClientSession = typeof document !== 'undefined' && document.cookie.includes('is_logged_in=1');
+  const refreshUser = useCallback(async () => {
+    const hasClientSession =
+      typeof document !== "undefined" && document.cookie.includes("is_logged_in=1");
     if (!hasSession && !hasClientSession) {
       setLoading(false);
       return;
     }
 
     try {
-      const res = await fetchApi('/auth/me');
+      const res = await fetchApi("/auth/me");
       if (res.ok) {
         const data = await res.json();
         setUser(data.user);
@@ -54,28 +60,30 @@ export function AuthProvider({ children, hasSession }: { children: React.ReactNo
     } finally {
       setLoading(false);
     }
-  };
+  }, [hasSession]);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     try {
-      await fetchApi('/auth/logout', { method: 'POST' });
+      await fetchApi("/auth/logout", { method: "POST" });
     } catch (err) {
-      console.error('Logout failed', err);
+      console.error("Logout failed", err);
     } finally {
+      clearCachedCsrfToken();
       setUser(null);
-      if (typeof window !== 'undefined') {
-        window.location.href = '/login';
+      if (typeof window !== "undefined") {
+        window.location.href = "/login";
       }
     }
-  };
+  }, []);
 
   useEffect(() => {
     refreshUser();
-  }, []);
+  }, [refreshUser]);
 
-  return (
-    <AuthContext.Provider value={{ user, loading, refreshUser, logout }}>
-      {children}
-    </AuthContext.Provider>
+  const value = useMemo(
+    () => ({ user, loading, refreshUser, logout }),
+    [user, loading, refreshUser, logout]
   );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

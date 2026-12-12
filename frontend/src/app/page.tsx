@@ -1,12 +1,18 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useMemo } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import Navigation from "@/components/Navigation";
 import { CheckCircle2, XCircle, Info } from "lucide-react";
 import { hashLeaf } from "@/lib/crypto";
+import { EXPECTED_NETWORK_NAME } from "@/lib/contracts";
 import { useAuth } from "@/providers/AuthProvider";
-import MerkleEvaluationInfoModal from "@/components/MerkleEvaluationInfoModal";
+
+const MerkleEvaluationInfoModal = dynamic(
+  () => import("@/components/MerkleEvaluationInfoModal"),
+  { ssr: false }
+);
 
 export default function HomePage() {
   const { user } = useAuth();
@@ -21,7 +27,10 @@ export default function HomePage() {
   const sampleSalt = "0x7777777777777777777777777777777777777777777777777777777777777777";
 
   // Precalculated authentic proof nodes for the sample tree
-  const sampleLeafHash = hashLeaf(sampleKey, sampleValue, sampleSalt);
+  const sampleLeafHash = useMemo(
+    () => hashLeaf(sampleKey, sampleValue, sampleSalt),
+    [sampleKey, sampleValue]
+  );
   const sampleSibling1 = "0x16cad4358a1fd669804ede36322ce2e871fd4e60d3579ca7390fdaa3888e1fec";
   const sampleSibling2 = "0x44d3de99cf4347d3533f8cb401d6d752045d4972afcd88850f28c72ce74340aa";
   
@@ -260,7 +269,7 @@ export default function HomePage() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A]" />
-            <span>ZeroVault Smart Contracts Deployed on Localhost (Chain ID 31337)</span>
+            <span>ZeroVault Smart Contracts Deployed on {EXPECTED_NETWORK_NAME}</span>
           </div>
           <div>Audit-Grade Verification Protocol</div>
         </div>

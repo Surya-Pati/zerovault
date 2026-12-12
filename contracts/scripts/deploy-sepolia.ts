@@ -43,27 +43,44 @@ async function main() {
   console.log(`\n>>> [SUCCESS] ZeroVault deployed to Sepolia: ${contractAddress}`);
   console.log(`Etherscan link: https://sepolia.etherscan.io/address/${contractAddress}`);
 
-  // Whitelist buyers for demo
-  console.log("\nWhitelisting buyer accounts on Sepolia...");
-  const buyerWallets = [
-    "0x7e627b8eb7f129719da32e315a20b0f39a1e4bc9", // User MetaMask wallet
-    "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-    "0x90f79bf6eb2c4f870365e785982e1f101e93b906",
-    "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-  ];
-  for (const buyer of buyerWallets) {
-    try {
-      console.log(`  -> Whitelisting ${buyer}...`);
-      const kycTx = await vault.setKYCStatus(buyer, true, {
-        gasLimit: 60000,
-        maxFeePerGas: maxFee,
-        maxPriorityFeePerGas: maxPriorityFee,
-      });
-      await kycTx.wait(1);
-      console.log(`     [OK] ${buyer} whitelisted on Sepolia.`);
-    } catch (e: any) {
-      console.warn(`     [WARN] Could not whitelist ${buyer}:`, e.message);
+  // Optional comma-separated buyer wallets to whitelist on Sepolia
+  const buyerWallets = (process.env.SEPOLIA_BUYER_WHITELIST || "")
+    .split(",")
+    .map((addr) => addr.trim())
+    .filter(Boolean);
+
+  if (buyerWallets.length > 0) {
+    console.log("\nWhitelisting configured buyer accounts on Sepolia...");
+    if (typeof (vault as any).batchSetKYCStatus === "function") {
+      try {
+        const tx = await (vault as any).batchSetKYCStatus(buyerWallets, true, {
+          gasLimit: 60000 * buyerWallets.length,
+          maxFeePerGas: maxFee,
+          maxPriorityFeePerGas: maxPriorityFee,
+        });
+        await tx.wait(1);
+        console.log(`  -> [OK] Batch whitelisted ${buyerWallets.length} buyers on Sepolia.`);
+      } catch (e: any) {
+        console.warn("  -> [WARN] Batch whitelist failed:", e.message);
+      }
+    } else {
+      for (const buyer of buyerWallets) {
+        try {
+          console.log(`  -> Whitelisting ${buyer}...`);
+          const kycTx = await vault.setKYCStatus(buyer, true, {
+            gasLimit: 60000,
+            maxFeePerGas: maxFee,
+            maxPriorityFeePerGas: maxPriorityFee,
+          });
+          await kycTx.wait(1);
+          console.log(`     [OK] ${buyer} whitelisted on Sepolia.`);
+        } catch (e: any) {
+          console.warn(`     [WARN] Could not whitelist ${buyer}:`, e.message);
+        }
+      }
     }
+  } else {
+    console.log("\nSkipping buyer KYC whitelisting (SEPOLIA_BUYER_WHITELIST not set).");
   }
 
   // Automatically update config files
@@ -72,7 +89,10 @@ async function main() {
   const backendEnvPath = path.resolve(__dirname, "../../backend/.env");
   const frontendContractsPath = path.resolve(__dirname, "../../frontend/src/lib/contracts.ts");
 
-  const sepoliaRpc = process.env.SEPOLIA_RPC_URL || "https://eth-sepolia.g.alchemy.com/v2/alch_6Vg9aD0dEisSAvxZ4lUfn";
+  const sepoliaRpc =
+    process.env.SEPOLIA_RPC_URL ||
+    process.env.RPC_URL ||
+    "https://ethereum-sepolia-rpc.publicnode.com";
 
   if (fs.existsSync(rootEnvPath)) {
     let content = fs.readFileSync(rootEnvPath, "utf8");
@@ -90,10 +110,12 @@ async function main() {
     console.log("  -> Updated backend/.env");
   }
 
-  // Update frontend .env.local
+  // Update frontend .env.local using a public/non-secret browser RPC endpoint
+  const publicFrontendRpc =
+    process.env.NEXT_PUBLIC_RPC_URL || "https://ethereum-sepolia-rpc.publicnode.com";
   const frontendEnvPath = path.resolve(__dirname, "../../frontend/.env.local");
   const frontendEnvContent = `NEXT_PUBLIC_ZEROVAULT_ADDRESS="${contractAddress}"
-NEXT_PUBLIC_RPC_URL="${sepoliaRpc}"
+NEXT_PUBLIC_RPC_URL="${publicFrontendRpc}"
 NEXT_PUBLIC_CHAIN_ID=11155111
 NEXT_PUBLIC_API_URL=http://localhost:3001/api
 `;

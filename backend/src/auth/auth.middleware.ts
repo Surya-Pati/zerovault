@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { doubleCsrf } from 'csrf-csrf';
 import { Role } from '@prisma/client';
 import prisma from '../prisma';
+import { AUTH_USER_SELECT } from '../services/escrow.service';
 
 // ─── Secret Validation ──────────────────────────────────────────────
 // Crash on startup if critical secrets are missing.
@@ -34,24 +35,29 @@ export const {
   getCsrfTokenFromRequest: (req: Request) => req.headers['x-csrf-token'] as string,
 });
 
-export const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
-  // Accept token from cookie OR Authorization header
-  let token = req.cookies?.session;
+function extractToken(req: Request): string | null {
+  const cookieToken = req.cookies?.session;
+  if (cookieToken) return cookieToken;
 
-  if (!token) {
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      token = authHeader.slice(7);
-    }
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7);
   }
+  return null;
+}
 
+export const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
+  const token = extractToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
   try {
-    const payload = jwt.verify(token, JWT_SECRET) as { userId: string, role: Role };
-    const user = await prisma.user.findUnique({ where: { id: payload.userId } });
+    const payload = jwt.verify(token, JWT_SECRET) as { userId: string; role: Role };
+    const user = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: AUTH_USER_SELECT,
+    });
 
     if (!user) {
       return res.status(401).json({ error: 'Unauthorized' });
@@ -59,10 +65,30 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
 
     (req as any).user = user;
     next();
-  } catch (error) {
-    // Don't distinguish between expired, invalid, or malformed tokens
+  } catch {
     res.status(401).json({ error: 'Unauthorized' });
   }
+};
+
+export const optionalAuth = async (req: Request, _res: Response, next: NextFunction) => {
+  const token = extractToken(req);
+  if (!token) {
+    return next();
+  }
+
+  try {
+    const payload = jwt.verify(token, JWT_SECRET) as { userId: string; role: Role };
+    const user = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: AUTH_USER_SELECT,
+    });
+    if (user) {
+      (req as any).user = user;
+    }
+  } catch {
+    // Ignore invalid/expired tokens on public routes
+  }
+  next();
 };
 
 export const requireRole = (allowedRoles: Role[]) => {

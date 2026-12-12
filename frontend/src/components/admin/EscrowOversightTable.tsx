@@ -2,7 +2,8 @@
 
 import React, { useState, useMemo } from "react";
 import Link from "next/link";
-import { formatEther } from "ethers";
+import { formatWeiToEth } from "@/lib/utils";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import { Layers, Search, Check, Copy, ExternalLink } from "lucide-react";
 
 export interface ListingSummary {
@@ -29,26 +30,9 @@ export default function EscrowOversightTable({
 }: EscrowOversightTableProps) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<string>("ALL");
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const { copiedKey, copy: copyRoot } = useCopyToClipboard();
 
-  const copyRoot = async (root: string, id: string) => {
-    try {
-      await navigator.clipboard.writeText(root);
-      setCopiedKey(id);
-      setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      // Clipboard write failed or denied
-    }
-  };
-
-  const formatPrice = (priceWei?: string): string => {
-    if (!priceWei) return "0";
-    try {
-      return formatEther(BigInt(priceWei));
-    } catch {
-      return "0";
-    }
-  };
+  const formatPrice = (priceWei?: string): string => formatWeiToEth(priceWei);
 
   const filteredListings = useMemo(() => {
     return listings.filter((l) => {

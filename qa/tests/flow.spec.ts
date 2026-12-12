@@ -4,7 +4,7 @@ import { test, expect } from '@playwright/test';
 // 1. Landing / Login Page – renders correctly
 // ────────────────────────────────────────────
 test.describe('Login Page', () => {
-  test('renders the Authenticate Protocol card', async ({ page }) => {
+  test('renders the Authenticate Protocol Session card', async ({ page }) => {
     const errors: string[] = [];
     page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
 
@@ -12,10 +12,10 @@ test.describe('Login Page', () => {
     await page.waitForLoadState('networkidle');
 
     // Core heading
-    await expect(page.getByText('Authenticate Protocol')).toBeVisible();
+    await expect(page.getByText('Authenticate Protocol Session')).toBeVisible();
 
     // Web3 connect CTA
-    await expect(page.getByText('Connect Web3 Wallet')).toBeVisible();
+    await expect(page.getByRole('button', { name: /Connect & Sign in with Ethereum/i })).toBeVisible();
 
     // Registration link
     const initLink = page.locator('a[href="/register"]');
@@ -29,7 +29,7 @@ test.describe('Login Page', () => {
     await page.waitForLoadState('networkidle');
 
     // Click the connect button (no MetaMask injected in Playwright)
-    await page.getByText('Connect Web3 Wallet').click();
+    await page.getByRole('button', { name: /Connect & Sign in with Ethereum/i }).click();
 
     // Should show an error about missing wallet
     await expect(page.getByText(/wallet not detected/i)).toBeVisible({ timeout: 5000 });
@@ -40,7 +40,7 @@ test.describe('Login Page', () => {
 // 2. Register Page – renders correctly
 // ────────────────────────────────────────────
 test.describe('Register Page', () => {
-  test('renders the Initialize Node card with role selection', async ({ page }) => {
+  test('renders the Provision Protocol Identity card with role selection', async ({ page }) => {
     const errors: string[] = [];
     page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
 
@@ -48,11 +48,11 @@ test.describe('Register Page', () => {
     await page.waitForLoadState('networkidle');
 
     // Core heading
-    await expect(page.getByText('Initialize Node')).toBeVisible();
+    await expect(page.getByText('Provision Protocol Identity')).toBeVisible();
 
     // Role buttons
-    await expect(page.getByText('BUYER')).toBeVisible();
-    await expect(page.getByText('RESEARCHER')).toBeVisible();
+    await expect(page.getByRole('button', { name: /Institutional Buyer/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Security Researcher/i })).toBeVisible();
 
     // Login link
     const loginLink = page.locator('a[href="/login"]');
@@ -66,15 +66,14 @@ test.describe('Register Page', () => {
     await page.waitForLoadState('networkidle');
 
     // Click BUYER
-    await page.getByRole('button', { name: 'BUYER' }).click();
-    // The button should now have the active state (cyan text)
-    const buyerBtn = page.getByRole('button', { name: 'BUYER' });
-    await expect(buyerBtn).toHaveClass(/text-cyan-400/);
+    const buyerBtn = page.getByRole('button', { name: /Institutional Buyer/i });
+    await buyerBtn.click();
+    await expect(buyerBtn).toHaveClass(/border-\[#2563EB\]/);
 
     // Click RESEARCHER
-    await page.getByRole('button', { name: 'RESEARCHER' }).click();
-    const researcherBtn = page.getByRole('button', { name: 'RESEARCHER' });
-    await expect(researcherBtn).toHaveClass(/text-cyan-400/);
+    const researcherBtn = page.getByRole('button', { name: /Security Researcher/i });
+    await researcherBtn.click();
+    await expect(researcherBtn).toHaveClass(/border-\[#2563EB\]/);
   });
 });
 
@@ -85,19 +84,19 @@ test.describe('Auth Guards (Unauthenticated)', () => {
   test('/listings redirects to /login', async ({ page }) => {
     await page.goto('/listings');
     await page.waitForURL('**/login');
-    await expect(page.getByText('Authenticate Protocol')).toBeVisible();
+    await expect(page.getByText('Authenticate Protocol Session')).toBeVisible();
   });
 
   test('/submit redirects to /login', async ({ page }) => {
     await page.goto('/submit');
     await page.waitForURL('**/login');
-    await expect(page.getByText('Authenticate Protocol')).toBeVisible();
+    await expect(page.getByText('Authenticate Protocol Session')).toBeVisible();
   });
 
   test('/admin redirects to /login', async ({ page }) => {
     await page.goto('/admin');
     await page.waitForURL('**/login');
-    await expect(page.getByText('Authenticate Protocol')).toBeVisible();
+    await expect(page.getByText('Authenticate Protocol Session')).toBeVisible();
   });
 });
 
@@ -144,7 +143,7 @@ test.describe('Responsive Layout Checks', () => {
     await page.goto('/login');
     await page.waitForLoadState('networkidle');
 
-    const card = page.locator('[class*="backdrop-blur"]').first();
+    const card = page.locator('div[class*="bg-[#14171E]"]').first();
     await expect(card).toBeVisible();
 
     const box = await card.boundingBox();
@@ -167,16 +166,16 @@ test.describe('Navigation Flow', () => {
   test('can navigate login → register → login', async ({ page }) => {
     await page.goto('/login');
     await page.waitForLoadState('networkidle');
-    await expect(page.getByText('Authenticate Protocol')).toBeVisible();
+    await expect(page.getByText('Authenticate Protocol Session')).toBeVisible();
 
-    // Click "Initialize →" link to register
+    // Click register link
     await page.locator('a[href="/register"]').click();
     await page.waitForURL('**/register');
-    await expect(page.getByText('Initialize Node')).toBeVisible();
+    await expect(page.getByText('Provision Protocol Identity')).toBeVisible();
 
     // Click login link back
     await page.locator('a[href="/login"]').click();
     await page.waitForURL('**/login');
-    await expect(page.getByText('Authenticate Protocol')).toBeVisible();
+    await expect(page.getByText('Authenticate Protocol Session')).toBeVisible();
   });
 });

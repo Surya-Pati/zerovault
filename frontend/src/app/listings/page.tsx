@@ -14,8 +14,8 @@ import {
   RefreshCw,
   Coins
 } from "lucide-react";
-import { formatEther } from "ethers";
 import { fetchApi } from "@/lib/api";
+import { formatWeiToEth } from "@/lib/utils";
 import { useAuth } from "@/providers/AuthProvider";
 
 interface ListingItem {
@@ -60,27 +60,17 @@ export default function ListingsBrowsePage() {
     loadListings();
   }, []);
 
-  const formatEthPrice = (priceWei?: string): string => {
-    if (!priceWei) return "0.00";
-    try {
-      const ethString = formatEther(BigInt(priceWei));
-      const num = parseFloat(ethString);
-      if (num > 0 && num < 0.01) {
-        return ethString; // Preserve exact 0.001 ETH
-      }
-      return num.toFixed(2);
-    } catch {
-      return "0.00";
-    }
-  };
+  const formatEthPrice = (priceWei?: string): string => formatWeiToEth(priceWei, 2);
 
   const filtered = useMemo(() => {
+    const query = search.toLowerCase();
     return listings.filter((item) => {
       if (item.status === "EXPIRED" || item.status === "REFUNDED") return false;
       const matchesSearch =
-        item.title.toLowerCase().includes(search.toLowerCase()) ||
-        item.category?.toLowerCase().includes(search.toLowerCase()) ||
-        item.merkle_root?.toLowerCase().includes(search.toLowerCase());
+        !query ||
+        item.title.toLowerCase().includes(query) ||
+        item.category?.toLowerCase().includes(query) ||
+        item.merkle_root?.toLowerCase().includes(query);
       const matchesSeverity =
         selectedSeverity === "ALL" || item.severity === selectedSeverity;
       const matchesStatus =
@@ -89,25 +79,28 @@ export default function ListingsBrowsePage() {
     });
   }, [listings, search, selectedSeverity, selectedStatus]);
 
-  // Protocol Metrics
-  const activeCount = useMemo(
-    () => listings.filter((l) => l.status === "COMMITTED" || l.status === "BOUNTY_LOCKED").length,
-    [listings]
-  );
-  const settledCount = useMemo(
-    () => listings.filter((l) => l.status === "SETTLED").length,
-    [listings]
-  );
-  const totalVolumeEth = useMemo(() => {
+  // Protocol Metrics computed in a single pass
+  const { activeCount, settledCount, totalVolumeEth } = useMemo(() => {
+    let active = 0;
+    let settled = 0;
     let sumWei = BigInt(0);
-    listings
-      .filter((l) => l.status === "SETTLED" && l.price_wei)
-      .forEach((l) => {
-        try {
-          sumWei += BigInt(l.price_wei!);
-        } catch {}
-      });
-    return formatEthPrice(sumWei.toString());
+    for (const l of listings) {
+      if (l.status === "COMMITTED" || l.status === "BOUNTY_LOCKED") {
+        active++;
+      } else if (l.status === "SETTLED") {
+        settled++;
+        if (l.price_wei) {
+          try {
+            sumWei += BigInt(l.price_wei);
+          } catch {}
+        }
+      }
+    }
+    return {
+      activeCount: active,
+      settledCount: settled,
+      totalVolumeEth: formatWeiToEth(sumWei.toString(), 2),
+    };
   }, [listings]);
 
   const getSeverityBorderColor = (severity: string) => {

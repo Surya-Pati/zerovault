@@ -1,47 +1,43 @@
-import { BrowserProvider, JsonRpcProvider, Contract, parseEther, formatEther, keccak256, toUtf8Bytes, hashMessage, SigningKey, isHexString, getBytes } from 'ethers';
+import {
+  BrowserProvider,
+  JsonRpcProvider,
+  Contract,
+  parseEther,
+  formatEther,
+  keccak256,
+  toUtf8Bytes,
+  hashMessage,
+  SigningKey,
+  isHexString,
+} from "ethers";
+import {
+  ZEROVAULT_ABI,
+  ZERO_ADDRESS,
+  ensureHexPrefix,
+  normalizeHexKey,
+  computeKeyHash,
+  computeEscrowId,
+} from "@zerovault/shared";
 
-export const DEFAULT_ZEROVAULT_ADDRESS = process.env.NEXT_PUBLIC_ZEROVAULT_ADDRESS || '0x66AfE225958aF56E6fB99995897ED3EF17013185';
-export const DEFAULT_RPC_URL = process.env.NEXT_PUBLIC_RPC_URL || 'http://127.0.0.1:8545';
+export { ZEROVAULT_ABI, ZERO_ADDRESS, normalizeHexKey, computeKeyHash, computeEscrowId };
 
-export const ZEROVAULT_ABI = [
-  "function escrows(bytes32) view returns (bytes32 keyHash, bytes32 ipfsHash, address seller, address vendor, uint256 askingPrice, uint256 bountyAmount, uint256 commitTimestamp, uint256 bountyLockedAt, uint256 pauseOffset, bytes buyerPublicKey, bytes encryptedKey, uint8 state)",
-  "function commitVulnerability(bytes32 merkleRoot, bytes32 keyHash, address vendor, uint256 askingPrice, bytes32 ipfsHash) external",
-  "function lockBounty(bytes32 merkleRoot, bytes calldata buyerPublicKey) external payable",
-  "function revealAndClaim(bytes32 merkleRoot, bytes calldata decryptionKey, bytes calldata encryptedKeyForBuyer) external",
-  "function triggerDeadMansSwitch(bytes32 merkleRoot) external",
-  "function reclaimBounty(bytes32 merkleRoot) external",
-  "function verifyPartialLeaf(bytes32 merkleRoot, bytes32 leaf, bytes32[] calldata proof) public pure returns (bool)",
-  "event VulnerabilityCommitted(bytes32 indexed merkleRoot, address indexed seller, address indexed vendor, bytes32 keyHash, uint256 askingPrice, bytes32 ipfsHash)",
-  "event BountyLocked(bytes32 indexed merkleRoot, address indexed buyer, uint256 amount, bytes buyerPublicKey)",
-  "event SettlementConfirmed(bytes32 indexed merkleRoot, bytes32 keyHash, bytes encryptedKey)",
-  "event VaultExpired(bytes32 indexed merkleRoot)",
-  "event BountyReclaimed(bytes32 indexed merkleRoot)",
-  "event KYCStatusUpdated(address indexed user, bool status)",
-  "function isKYCVerified(address) view returns (bool)",
-  "function setKYCStatus(address user, bool status) external",
-  "function pause() external",
-  "function unpause() external",
-  "function paused() view returns (bool)",
-  "function totalPausedTime() view returns (uint256)",
-  "function pausedAt() view returns (uint256)",
-  "function COMMIT_TIMEOUT() view returns (uint256)",
-  "function RECLAIM_TIMEOUT() view returns (uint256)",
-  "function getActiveLockElapsed(bytes32) view returns (uint256)",
-  "function withdrawRefund() external",
-  "function refunds(address) view returns (uint256)",
-  "event RefundWithdrawn(address indexed recipient, uint256 amount)"
-];
+export const DEFAULT_ZEROVAULT_ADDRESS =
+  process.env.NEXT_PUBLIC_ZEROVAULT_ADDRESS || "0x66AfE225958aF56E6fB99995897ED3EF17013185";
+export const DEFAULT_RPC_URL = process.env.NEXT_PUBLIC_RPC_URL || "http://127.0.0.1:8545";
 
-export const EXPECTED_CHAIN_ID = BigInt(
-  process.env.NEXT_PUBLIC_CHAIN_ID || 11155111
-);
+export const EXPECTED_CHAIN_ID = BigInt(process.env.NEXT_PUBLIC_CHAIN_ID || 11155111);
 
-export const EXPECTED_NETWORK_NAME = EXPECTED_CHAIN_ID === BigInt(11155111) ? 'Ethereum Sepolia' : 'Hardhat Localhost (31337)';
+export const EXPECTED_NETWORK_NAME =
+  EXPECTED_CHAIN_ID === BigInt(11155111) ? "Ethereum Sepolia" : "Hardhat Localhost (31337)";
 
-/**
- * Validates that the user's connected wallet is on the expected chain ID.
- * Blocks the transaction and logs/throws an error if there is a mismatch.
- */
+export function getExplorerAddressUrl(address: string = DEFAULT_ZEROVAULT_ADDRESS): string {
+  const base =
+    EXPECTED_CHAIN_ID === BigInt(11155111)
+      ? "https://sepolia.etherscan.io"
+      : "https://etherscan.io";
+  return `${base}/address/${address}`;
+}
+
 export async function validateChainId(provider: BrowserProvider): Promise<void> {
   const network = await provider.getNetwork();
   if (network.chainId !== EXPECTED_CHAIN_ID) {
@@ -57,7 +53,7 @@ export enum EscrowStateOnChain {
   BOUNTY_LOCKED = 2,
   SETTLED = 3,
   EXPIRED = 4,
-  REFUNDED = 5
+  REFUNDED = 5,
 }
 
 export interface OnChainEscrow {
@@ -76,40 +72,64 @@ export interface OnChainEscrow {
   state: EscrowStateOnChain;
 }
 
-export function getReadRpcProvider() {
-  return new JsonRpcProvider(DEFAULT_RPC_URL);
+let cachedRpcProvider: JsonRpcProvider | null = null;
+const verifiedContractAddresses = new Set<string>();
+
+export function getReadRpcProvider(): JsonRpcProvider {
+  if (!cachedRpcProvider) {
+    cachedRpcProvider = new JsonRpcProvider(DEFAULT_RPC_URL);
+  }
+  return cachedRpcProvider;
 }
 
-export async function getWeb3Provider() {
-  if (typeof window !== 'undefined' && (window as any).ethereum) {
-    const provider = new BrowserProvider((window as any).ethereum);
-    return provider;
+export async function getWeb3Provider(): Promise<BrowserProvider | null> {
+  if (typeof window !== "undefined" && window.ethereum) {
+    return new BrowserProvider(window.ethereum as any);
   }
   return null;
 }
 
-export async function getZeroVaultContract(contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS, withSigner: boolean = false) {
+async function ensureContractDeployed(
+  provider: BrowserProvider | JsonRpcProvider,
+  contractAddress: string
+): Promise<boolean> {
+  const key = contractAddress.toLowerCase();
+  if (verifiedContractAddresses.has(key)) return true;
+  const code = await provider.getCode(contractAddress);
+  if (!code || code === "0x" || code === "0x0") {
+    return false;
+  }
+  verifiedContractAddresses.add(key);
+  return true;
+}
+
+export async function getZeroVaultContract(
+  contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS,
+  withSigner: boolean = false
+) {
   if (withSigner) {
     const provider = await getWeb3Provider();
     if (!provider) return null;
     await validateChainId(provider);
-    const code = await provider.getCode(contractAddress);
-    if (!code || code === '0x' || code === '0x0') {
-      throw new Error(`No smart contract found at address ${contractAddress}. Please deploy or synchronize contracts with 'pnpm sync'.`);
+    const hasCode = await ensureContractDeployed(provider, contractAddress);
+    if (!hasCode) {
+      throw new Error(
+        `No smart contract found at address ${contractAddress}. Please deploy or synchronize contracts with 'pnpm sync'.`
+      );
     }
     const signer = await provider.getSigner();
     return new Contract(contractAddress, ZEROVAULT_ABI, signer);
   }
 
-  // For read-only calls: first try the user's active browser provider (MetaMask) so state matches user's wallet
   const browserProvider = await getWeb3Provider();
   if (browserProvider) {
     try {
       return new Contract(contractAddress, ZEROVAULT_ABI, browserProvider);
-    } catch {}
+    } catch {
+      // Fallback to RPC
+    }
   }
 
-  // Fallback to direct JsonRpcProvider
   try {
     const rpcProvider = getReadRpcProvider();
     return new Contract(contractAddress, ZEROVAULT_ABI, rpcProvider);
@@ -118,54 +138,49 @@ export async function getZeroVaultContract(contractAddress: string = DEFAULT_ZER
   }
 }
 
-export async function fetchOnChainEscrow(merkleRoot: string, contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS): Promise<OnChainEscrow | null> {
+export async function fetchOnChainEscrow(
+  escrowIdOrRoot: string,
+  contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
+): Promise<OnChainEscrow | null> {
   try {
     const contract = await getZeroVaultContract(contractAddress, false);
     if (!contract) return null;
 
-    // Check if contract bytecode is deployed at this address to prevent BAD_DATA errors (value="0x")
-    const provider = contract.runner?.provider;
+    const provider = contract.runner?.provider as BrowserProvider | JsonRpcProvider | undefined;
     if (provider) {
-      try {
-        const code = await provider.getCode(contractAddress);
-        if (!code || code === '0x' || code === '0x0') {
-          return null;
-        }
-      } catch {
-        return null;
-      }
+      const hasCode = await ensureContractDeployed(provider, contractAddress).catch(() => false);
+      if (!hasCode) return null;
     }
 
-    const formattedRoot = merkleRoot.startsWith('0x') ? merkleRoot : `0x${merkleRoot}`;
-    const result = await contract.escrows(formattedRoot);
+    const formattedId = ensureHexPrefix(escrowIdOrRoot);
+    const result = await contract.escrows(formattedId);
 
     return {
-      keyHash: result[0] || result.keyHash,
-      ipfsHash: result[1] || result.ipfsHash || "0x",
-      seller: result[2] || result.seller,
-      vendor: result[3] || result.vendor,
-      askingPriceEth: formatEther(result[4] !== undefined ? result[4] : (result.askingPrice || BigInt(0))),
-      bountyAmountEth: formatEther(result[5] !== undefined ? result[5] : (result.bountyAmount || BigInt(0))),
-      commitTimestamp: Number(result[6] !== undefined ? result[6] : (result.commitTimestamp || 0)),
-      bountyLockedAt: Number(result[7] !== undefined ? result[7] : (result.bountyLockedAt || 0)),
-      pauseOffset: Number(result[8] !== undefined ? result[8] : (result.pauseOffset || result.pauseOffsetAtLock || 0)),
-      pauseOffsetAtLock: Number(result[8] !== undefined ? result[8] : (result.pauseOffset || result.pauseOffsetAtLock || 0)),
-      buyerPublicKey: result[9] || result.buyerPublicKey || "",
-      encryptedKey: result[10] || result.encryptedKey || "",
-      state: Number(result[11] !== undefined ? result[11] : result.state) as EscrowStateOnChain,
+      keyHash: result.keyHash ?? result[0],
+      ipfsHash: result.ipfsHash ?? result[1] ?? "0x",
+      seller: result.seller ?? result[2],
+      commitTimestamp: Number(result.commitTimestamp ?? result[3] ?? 0),
+      bountyLockedAt: Number(result.bountyLockedAt ?? result[4] ?? 0),
+      vendor: result.vendor ?? result[5],
+      pauseOffset: Number(result.pauseOffset ?? result[6] ?? 0),
+      pauseOffsetAtLock: Number(result.pauseOffset ?? result[6] ?? 0),
+      state: Number(result.state ?? result[7]) as EscrowStateOnChain,
+      askingPriceEth: formatEther(result.askingPrice ?? result[8] ?? BigInt(0)),
+      bountyAmountEth: formatEther(result.bountyAmount ?? result[9] ?? BigInt(0)),
+      buyerPublicKey: result.buyerPublicKey ?? result[10] ?? "",
+      encryptedKey: result.encryptedKey ?? result[11] ?? "",
     };
   } catch (err: any) {
-    // Only warn if it's an unexpected error rather than uncommitted or empty bytecode
-    if (!err?.message?.includes('could not decode result data') && !err?.message?.includes('BAD_DATA')) {
-      console.warn('Failed to fetch on-chain escrow status:', err);
+    if (
+      !err?.message?.includes("could not decode result data") &&
+      !err?.message?.includes("BAD_DATA")
+    ) {
+      console.warn("Failed to fetch on-chain escrow status:", err);
     }
     return null;
   }
 }
 
-/**
- * Obtains or recovers the buyer's 33-byte compressed secp256k1 public key via wallet signature.
- */
 export async function getOrRegisterBuyerPublicKey(provider: BrowserProvider): Promise<string> {
   const signer = await provider.getSigner();
   const registrationMsg = "ZeroVault Asymmetric Key Exchange Public Key Registration";
@@ -176,13 +191,13 @@ export async function getOrRegisterBuyerPublicKey(provider: BrowserProvider): Pr
 }
 
 export async function lockBountyOnChain(
-  merkleRoot: string, 
-  amountEth: string, 
+  escrowId: string,
+  amountEth: string,
   buyerPublicKey?: string,
   contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
 ) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
   const provider = await getWeb3Provider();
   let pubKey = buyerPublicKey;
@@ -190,115 +205,115 @@ export async function lockBountyOnChain(
     pubKey = await getOrRegisterBuyerPublicKey(provider);
   }
   if (!pubKey) {
-    throw new Error('Failed to obtain buyer secp256k1 public key for ECIES encryption.');
+    throw new Error("Failed to obtain buyer secp256k1 public key for ECIES encryption.");
   }
 
-  const formattedRoot = merkleRoot.startsWith('0x') ? merkleRoot : `0x${merkleRoot}`;
-  const tx = await contract.lockBounty(formattedRoot, pubKey, { value: parseEther(amountEth) });
+  const formattedId = ensureHexPrefix(escrowId);
+  const tx = await contract.lockBounty(formattedId, pubKey, { value: parseEther(amountEth) });
   const receipt = await tx.wait();
   if (receipt && receipt.status === 0) throw new Error("Transaction reverted on-chain (lockBounty).");
   return receipt;
 }
 
 export async function revealAndClaimOnChain(
-  merkleRoot: string, 
+  escrowId: string,
   decryptionKey: string,
-  encryptedKeyForBuyer: string, 
+  encryptedKeyForBuyer: string,
   contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
 ) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
-  const formattedRoot = merkleRoot.startsWith('0x') ? merkleRoot : `0x${merkleRoot}`;
+  const formattedId = ensureHexPrefix(escrowId);
   const cleanKey = normalizeHexKey(decryptionKey);
   const hex = `0x${cleanKey}`;
   const keyBytes = isHexString(hex, 32) ? hex : toUtf8Bytes(cleanKey);
-  const formattedEncryptedKey = encryptedKeyForBuyer.startsWith('0x') ? encryptedKeyForBuyer : `0x${encryptedKeyForBuyer}`;
-  const tx = await contract.revealAndClaim(formattedRoot, keyBytes, formattedEncryptedKey);
+  const formattedEncryptedKey = ensureHexPrefix(encryptedKeyForBuyer);
+  const tx = await contract.revealAndClaim(formattedId, keyBytes, formattedEncryptedKey);
   const receipt = await tx.wait();
   if (receipt && receipt.status === 0) throw new Error("Transaction reverted on-chain (revealAndClaim).");
   return receipt;
 }
 
-export async function triggerDeadMansSwitchOnChain(merkleRoot: string, contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS) {
+export async function triggerDeadMansSwitchOnChain(
+  escrowId: string,
+  contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
+) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
-  const formattedRoot = merkleRoot.startsWith('0x') ? merkleRoot : `0x${merkleRoot}`;
-  const tx = await contract.triggerDeadMansSwitch(formattedRoot);
+  const formattedId = ensureHexPrefix(escrowId);
+  const tx = await contract.triggerDeadMansSwitch(formattedId);
   const receipt = await tx.wait();
-  if (receipt && receipt.status === 0) throw new Error("Transaction reverted on-chain (triggerDeadMansSwitch).");
+  if (receipt && receipt.status === 0) {
+    throw new Error("Transaction reverted on-chain (triggerDeadMansSwitch).");
+  }
   return receipt;
 }
 
-export async function reclaimBountyOnChain(merkleRoot: string, contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS) {
+export async function reclaimBountyOnChain(
+  escrowId: string,
+  contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
+) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
-  const formattedRoot = merkleRoot.startsWith('0x') ? merkleRoot : `0x${merkleRoot}`;
-  const tx = await contract.reclaimBounty(formattedRoot);
+  const formattedId = ensureHexPrefix(escrowId);
+  const tx = await contract.reclaimBounty(formattedId);
   const receipt = await tx.wait();
   if (receipt && receipt.status === 0) throw new Error("Transaction reverted on-chain (reclaimBounty).");
   return receipt;
 }
 
-export function normalizeHexKey(key: string): string {
-  return key.trim().replace(/^0x/i, '').toLowerCase();
-}
-
-export function computeKeyHash(key: string): string {
-  const cleanKey = normalizeHexKey(key);
-  const hex = `0x${cleanKey}`;
-  if (isHexString(hex, 32)) {
-    return keccak256(getBytes(hex)).toLowerCase();
-  }
-  return keccak256(toUtf8Bytes(cleanKey)).toLowerCase();
-}
-
 export async function commitVulnerabilityOnChain(
-  merkleRoot: string, 
-  keyHash: string, 
-  vendorAddress: string, 
+  merkleRoot: string,
+  keyHash: string,
+  vendorAddress: string,
   askingPriceEth: string = "0.001",
   ipfsHash?: string,
   contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
 ) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
-  const formattedRoot = merkleRoot.startsWith('0x') ? merkleRoot : `0x${merkleRoot}`;
-  const formattedKeyHash = keyHash.startsWith('0x') ? keyHash : `0x${keyHash}`;
+  const formattedRoot = ensureHexPrefix(merkleRoot);
+  const formattedKeyHash = ensureHexPrefix(keyHash);
 
-  // ZeroVault v2 enforces `ipfsHash != bytes32(0)` (reverting with InvalidHash 0x0af806e0).
-  // If no explicit IPFS hash is provided or if it's all zeros, generate a deterministic non-zero digest from the Merkle root.
   const isZeroOrEmpty =
     !ipfsHash ||
-    ipfsHash === "0x" + "00".repeat(32) ||
+    ipfsHash === `0x${"00".repeat(32)}` ||
     ipfsHash === "0x0" ||
     ipfsHash === "0x" ||
     /^0x0+$/.test(ipfsHash);
 
-  const formattedIpfsHash = !isZeroOrEmpty && ipfsHash.startsWith('0x') && ipfsHash.length === 66
-    ? ipfsHash
-    : keccak256(toUtf8Bytes(ipfsHash && !isZeroOrEmpty ? ipfsHash : `zerovault://payload/${formattedRoot}`));
+  const formattedIpfsHash =
+    !isZeroOrEmpty && ipfsHash.startsWith("0x") && ipfsHash.length === 66
+      ? ipfsHash
+      : keccak256(toUtf8Bytes(ipfsHash && !isZeroOrEmpty ? ipfsHash : `zerovault://payload/${formattedRoot}`));
 
   const askingPriceWei = parseEther(askingPriceEth || "0.001");
 
   const tx = await contract.commitVulnerability(
-    formattedRoot, 
-    formattedKeyHash, 
+    formattedRoot,
+    formattedKeyHash,
     vendorAddress,
     askingPriceWei,
     formattedIpfsHash
   );
   const receipt = await tx.wait();
-  if (receipt && receipt.status === 0) throw new Error("Transaction reverted on-chain (commitVulnerability).");
+  if (receipt && receipt.status === 0) {
+    throw new Error("Transaction reverted on-chain (commitVulnerability).");
+  }
   return receipt;
 }
 
-export async function setKYCStatusOnChain(userAddress: string, status: boolean, contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS) {
+export async function setKYCStatusOnChain(
+  userAddress: string,
+  status: boolean,
+  contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
+) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
   const tx = await contract.setKYCStatus(userAddress, status);
   const receipt = await tx.wait();
@@ -308,7 +323,7 @@ export async function setKYCStatusOnChain(userAddress: string, status: boolean, 
 
 export async function pauseContractOnChain(contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
   const tx = await contract.pause();
   const receipt = await tx.wait();
@@ -318,7 +333,7 @@ export async function pauseContractOnChain(contractAddress: string = DEFAULT_ZER
 
 export async function unpauseContractOnChain(contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
   const tx = await contract.unpause();
   const receipt = await tx.wait();
@@ -326,7 +341,9 @@ export async function unpauseContractOnChain(contractAddress: string = DEFAULT_Z
   return receipt;
 }
 
-export async function getContractPausedState(contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS): Promise<boolean> {
+export async function getContractPausedState(
+  contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
+): Promise<boolean> {
   try {
     const contract = await getZeroVaultContract(contractAddress, false);
     if (!contract) return false;
@@ -336,22 +353,10 @@ export async function getContractPausedState(contractAddress: string = DEFAULT_Z
   }
 }
 
-export async function getActiveLockElapsedOnChain(
-  merkleRoot: string, 
+export async function getKYCStatus(
+  userAddress: string,
   contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
-): Promise<number> {
-  try {
-    const contract = await getZeroVaultContract(contractAddress, false);
-    if (!contract) return 0;
-    const formattedRoot = merkleRoot.startsWith('0x') ? merkleRoot : `0x${merkleRoot}`;
-    const elapsed = await contract.getActiveLockElapsed(formattedRoot);
-    return Number(elapsed);
-  } catch {
-    return 0;
-  }
-}
-
-export async function getKYCStatus(userAddress: string, contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS): Promise<boolean> {
+): Promise<boolean> {
   try {
     const contract = await getZeroVaultContract(contractAddress, false);
     if (!contract) return false;
@@ -362,8 +367,8 @@ export async function getKYCStatus(userAddress: string, contractAddress: string 
 }
 
 export function formatContractError(err: any): string {
-  const errStr = (err?.data || err?.message || JSON.stringify(err) || '').toLowerCase();
-  
+  const errStr = (err?.data || err?.message || JSON.stringify(err) || "").toLowerCase();
+
   if (errStr.includes("0xd93c0665") || errStr.includes("enforcedpause")) {
     return "Transaction reverted: ZeroVault is currently PAUSED by the emergency circuit breaker. Transactions cannot be processed until an admin unpauses the contract.";
   }
@@ -397,14 +402,17 @@ export function formatContractError(err: any): string {
   if (errStr.includes("0x0af806e0") || errStr.includes("invalidhash")) {
     return "Transaction reverted: Merkle root, key hash, or IPFS payload hash cannot be zero (InvalidHash).";
   }
-  if (errStr.includes("bad_data") || errStr.includes("could not decode") || errStr.includes("value=\"0x\"")) {
+  if (errStr.includes("bad_data") || errStr.includes("could not decode") || errStr.includes('value="0x"')) {
     return "Contract Error: No contract bytecode found at the configured address. Please ensure the local hardhat node has contracts deployed.";
   }
 
   return err?.reason || err?.message || "Web3 transaction failed.";
 }
 
-export async function getRefundBalance(userAddress: string, contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS): Promise<string> {
+export async function getRefundBalance(
+  userAddress: string,
+  contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS
+): Promise<string> {
   try {
     const contract = await getZeroVaultContract(contractAddress, false);
     if (!contract || !userAddress) return "0";
@@ -417,7 +425,7 @@ export async function getRefundBalance(userAddress: string, contractAddress: str
 
 export async function withdrawRefundOnChain(contractAddress: string = DEFAULT_ZEROVAULT_ADDRESS) {
   const contract = await getZeroVaultContract(contractAddress, true);
-  if (!contract) throw new Error('Web3 wallet not connected. Please install MetaMask.');
+  if (!contract) throw new Error("Web3 wallet not connected. Please install MetaMask.");
 
   const tx = await contract.withdrawRefund();
   const receipt = await tx.wait();
@@ -433,6 +441,7 @@ export interface ContractTimeoutConfig {
   pausedAt: number;
 }
 
+const immutableTimeoutCache = new Map<string, { commitTimeout: number; reclaimTimeout: number }>();
 const timeoutConfigCache = new Map<string, { config: ContractTimeoutConfig; timestamp: number }>();
 const CACHE_TTL_MS = 10000;
 
@@ -447,7 +456,6 @@ export async function fetchContractTimeoutConfig(
     return cached.config;
   }
 
-  // Fallbacks: default to 15s for demo mode, or 7/14 days in production
   const fallbackCommit = Number(process.env.NEXT_PUBLIC_COMMIT_TIMEOUT || 15);
   const fallbackReclaim = Number(process.env.NEXT_PUBLIC_RECLAIM_TIMEOUT || 15);
 
@@ -463,17 +471,28 @@ export async function fetchContractTimeoutConfig(
       };
     }
 
-    const [commitTimeoutRaw, reclaimTimeoutRaw, totalPausedTimeRaw, isPausedRaw, pausedAtRaw] = await Promise.all([
-      contract.COMMIT_TIMEOUT().catch(() => BigInt(fallbackCommit)),
-      contract.RECLAIM_TIMEOUT().catch(() => BigInt(fallbackReclaim)),
+    let immutables = immutableTimeoutCache.get(normalizedAddr);
+    if (!immutables) {
+      const [commitTimeoutRaw, reclaimTimeoutRaw] = await Promise.all([
+        contract.COMMIT_TIMEOUT().catch(() => BigInt(fallbackCommit)),
+        contract.RECLAIM_TIMEOUT().catch(() => BigInt(fallbackReclaim)),
+      ]);
+      immutables = {
+        commitTimeout: Number(commitTimeoutRaw),
+        reclaimTimeout: Number(reclaimTimeoutRaw),
+      };
+      immutableTimeoutCache.set(normalizedAddr, immutables);
+    }
+
+    const [totalPausedTimeRaw, isPausedRaw, pausedAtRaw] = await Promise.all([
       contract.totalPausedTime().catch(() => BigInt(0)),
       contract.paused().catch(() => false),
       contract.pausedAt().catch(() => BigInt(0)),
     ]);
 
     const config: ContractTimeoutConfig = {
-      commitTimeout: Number(commitTimeoutRaw),
-      reclaimTimeout: Number(reclaimTimeoutRaw),
+      commitTimeout: immutables.commitTimeout,
+      reclaimTimeout: immutables.reclaimTimeout,
       totalPausedTime: Number(totalPausedTimeRaw),
       isPaused: Boolean(isPausedRaw),
       pausedAt: Number(pausedAtRaw),

@@ -1,5 +1,5 @@
-import { MerkleTree } from 'merkletreejs';
-import { keccak256, toUtf8Bytes, isHexString, AbiCoder, randomBytes, hexlify } from 'ethers';
+import { keccak256, toUtf8Bytes, isHexString, AbiCoder, randomBytes, hexlify, concat } from 'ethers';
+import { ensureHexPrefix } from '../constants';
 
 export interface DisclosureClaim {
   key: string;
@@ -19,39 +19,61 @@ export interface RawDisclosureClaim {
 
 export type DisclosurePayloadInput = (DisclosureClaim | RawDisclosureClaim)[] | Record<string, string>;
 
+export interface MerkleTreeCompat {
+  getHexRoot: () => string;
+  getHexProof: (leafHash: string, index?: number) => string[];
+}
+
 export interface MerkleResult {
-  root: string;           // 0x-prefixed 32-byte hex
-  leafHashes: string[];   // 0x-prefixed 32-byte hex per leaf
+  root: string;              // 0x-prefixed 32-byte hex
+  leafHashes: string[];      // 0x-prefixed 32-byte hex per leaf
   leaves: DisclosureClaim[]; // Standardized claim leaves with individual salts
-  tree: MerkleTree;       // MerkleTree instance
+  tree: MerkleTreeCompat;    // Lightweight OpenZeppelin-compatible Merkle tree
 }
 
 export interface InclusionProof {
   leafIndex: number;
   leafHash: string;
   claim: DisclosureClaim;
-  proof: string[];        // 0x-prefixed bytes32 array
+  proof: string[];           // 0x-prefixed bytes32 array
 }
 
 const abiCoder = AbiCoder.defaultAbiCoder();
 
-/**
- * Pure function to compute keccak256 hash for data (string, hex, or bytes).
- * Returns a Buffer to ensure merkletreejs sorts and hashes pairs identically to OpenZeppelin's MerkleProof.
- */
-export function keccak256Hash(data: string | Uint8Array | Buffer): Buffer {
-  let hashHex: string;
-  if (typeof data === 'string') {
-    if (isHexString(data)) {
-      hashHex = keccak256(data);
-    } else {
-      hashHex = keccak256(toUtf8Bytes(data));
+function hashSortedPair(a: string, b: string): string {
+  const aLower = a.toLowerCase();
+  const bLower = b.toLowerCase();
+  return aLower <= bLower
+    ? keccak256(concat([aLower, bLower]))
+    : keccak256(concat([bLower, aLower]));
+}
+
+function buildSortedMerkleLayers(leafHashes: string[]): string[][] {
+  const layers: string[][] = [leafHashes.map((h) => ensureHexPrefix(h).toLowerCase())];
+  while (layers[layers.length - 1].length > 1) {
+    const current = layers[layers.length - 1];
+    const next: string[] = [];
+    for (let i = 0; i < current.length; i += 2) {
+      if (i + 1 < current.length) {
+        next.push(hashSortedPair(current[i], current[i + 1]));
+      } else {
+        // Odd trailing node promoted unchanged (matches merkletreejs sortPairs: true)
+        next.push(current[i]);
+      }
     }
-  } else {
-    hashHex = keccak256(data);
+    layers.push(next);
   }
-  // Remove '0x' and convert to Buffer
-  return Buffer.from(hashHex.slice(2), 'hex');
+  return layers;
+}
+
+/**
+ * Pure function to compute keccak256 hash for data (string or bytes).
+ */
+export function keccak256Hash(data: string | Uint8Array): string {
+  if (typeof data === 'string') {
+    return isHexString(data) ? keccak256(data) : keccak256(toUtf8Bytes(data));
+  }
+  return keccak256(data);
 }
 
 /**
@@ -63,7 +85,7 @@ export function hashLeaf(key: string, value: string, salt: string): string {
   if (!salt || typeof salt !== 'string') {
     throw new Error('Mandatory salt missing: every disclosure leaf must be salted');
   }
-  const formattedSalt = salt.startsWith('0x') ? salt : `0x${salt}`;
+  const formattedSalt = ensureHexPrefix(salt);
   if (!isHexString(formattedSalt, 32)) {
     throw new Error('Invalid salt: must be a 32-byte (256-bit) hex string');
   }
@@ -85,13 +107,12 @@ export function generateClaimSalt(): string {
 export function normalizePayload(input: DisclosurePayloadInput): DisclosureClaim[] {
   if (Array.isArray(input)) {
     return input.map((item) => {
-      const hasValidSalt = item.salt && typeof item.salt === 'string' && isHexString(item.salt.startsWith('0x') ? item.salt : `0x${item.salt}`, 32);
+      const formattedSalt = item.salt && typeof item.salt === 'string' ? ensureHexPrefix(item.salt) : '';
+      const hasValidSalt = Boolean(formattedSalt && isHexString(formattedSalt, 32));
       return {
         key: item.key.trim(),
         value: item.value.trim(),
-        salt: hasValidSalt
-          ? (item.salt!.startsWith('0x') ? item.salt! : `0x${item.salt}`)
-          : generateClaimSalt(),
+        salt: hasValidSalt ? formattedSalt : generateClaimSalt(),
         ...(Array.isArray(item.proof) ? { proof: [...item.proof] } : {}),
         ...(item.revealed !== undefined ? { revealed: item.revealed } : {}),
       };
@@ -115,16 +136,35 @@ export function createMerkleTree(payloadInput: DisclosurePayloadInput): MerkleRe
   }
 
   const leafHashes = leaves.map((claim) => hashLeaf(claim.key, claim.value, claim.salt));
-  
-  // Create MerkleTree with sortPairs: true for OpenZeppelin compatibility
-  const tree = new MerkleTree(leafHashes, keccak256Hash, { sortPairs: true });
-  const root = tree.getHexRoot();
+  const layers = buildSortedMerkleLayers(leafHashes);
+  const root = layers[layers.length - 1][0];
+
+  const getHexProof = (leafHash: string, index?: number): string[] => {
+    let idx = index !== undefined ? index : layers[0].indexOf(ensureHexPrefix(leafHash).toLowerCase());
+    if (idx < 0 || idx >= layers[0].length) {
+      return [];
+    }
+    const proof: string[] = [];
+    for (let layerIdx = 0; layerIdx < layers.length - 1; layerIdx++) {
+      const layer = layers[layerIdx];
+      const isRightNode = idx % 2 === 1;
+      const pairIdx = isRightNode ? idx - 1 : idx + 1;
+      if (pairIdx < layer.length) {
+        proof.push(layer[pairIdx]);
+      }
+      idx = Math.floor(idx / 2);
+    }
+    return proof;
+  };
 
   return {
     root,
     leafHashes,
     leaves,
-    tree,
+    tree: {
+      getHexRoot: () => root,
+      getHexProof,
+    },
   };
 }
 
@@ -139,7 +179,7 @@ export function getInclusionProof(merkleResult: MerkleResult, leafIndex: number)
 
   const rawClaim = merkleResult.leaves[leafIndex];
   const leafHash = merkleResult.leafHashes[leafIndex];
-  const proof = merkleResult.tree.getHexProof(leafHash);
+  const proof = merkleResult.tree.getHexProof(leafHash, leafIndex);
 
   return {
     leafIndex,
@@ -161,5 +201,16 @@ export function verifyProof(root: string, leafHash: string, proof: string[]): bo
   if (!root || !leafHash || !Array.isArray(proof)) {
     return false;
   }
-  return MerkleTree.verify(proof, leafHash, root, keccak256Hash, { sortPairs: true });
+  const normalizedRoot = ensureHexPrefix(root).toLowerCase();
+  let computed = ensureHexPrefix(leafHash).toLowerCase();
+  if (!isHexString(normalizedRoot, 32) || !isHexString(computed, 32)) {
+    return false;
+  }
+  for (const element of proof) {
+    if (typeof element !== 'string') return false;
+    const normalizedEl = ensureHexPrefix(element).toLowerCase();
+    if (!isHexString(normalizedEl, 32)) return false;
+    computed = hashSortedPair(computed, normalizedEl);
+  }
+  return computed === normalizedRoot;
 }

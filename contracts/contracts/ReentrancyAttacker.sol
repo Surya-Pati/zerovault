@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 interface IZeroVault {
     function revealAndClaim(
-        bytes32 merkleRoot,
+        bytes32 escrowId,
         bytes calldata decryptionKey,
         bytes calldata encryptedKeyForBuyer
     ) external;
@@ -13,13 +13,13 @@ interface IZeroVault {
         address vendor,
         uint256 askingPrice,
         bytes32 ipfsHash
-    ) external;
+    ) external returns (bytes32);
     function withdrawRefund() external;
 }
 
 contract ReentrancyAttacker {
     IZeroVault public vault;
-    bytes32 public targetMerkleRoot;
+    bytes32 public targetEscrowId;
     bytes public targetDecryptionKey;
     bytes public targetEncryptedKey;
     uint256 public attackCount;
@@ -29,11 +29,11 @@ contract ReentrancyAttacker {
     }
 
     function setTarget(
-        bytes32 _merkleRoot,
+        bytes32 _escrowId,
         bytes calldata _decryptionKey,
         bytes calldata _encryptedKey
     ) external {
-        targetMerkleRoot = _merkleRoot;
+        targetEscrowId = _escrowId;
         targetDecryptionKey = _decryptionKey;
         targetEncryptedKey = _encryptedKey;
     }
@@ -44,12 +44,12 @@ contract ReentrancyAttacker {
         address _vendor,
         uint256 _askingPrice,
         bytes32 _ipfsHash
-    ) external {
-        vault.commitVulnerability(_merkleRoot, _keyHash, _vendor, _askingPrice, _ipfsHash);
+    ) external returns (bytes32) {
+        return vault.commitVulnerability(_merkleRoot, _keyHash, _vendor, _askingPrice, _ipfsHash);
     }
 
     function attack() external {
-        vault.revealAndClaim(targetMerkleRoot, targetDecryptionKey, targetEncryptedKey);
+        vault.revealAndClaim(targetEscrowId, targetDecryptionKey, targetEncryptedKey);
         vault.withdrawRefund();
     }
 

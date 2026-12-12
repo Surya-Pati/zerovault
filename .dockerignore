@@ -1,0 +1,16 @@
+.git
+**/.env
+**/.env.*
+!**/.env.example
+node_modules
+**/node_modules
+**/.next
+**/dist
+**/coverage
+**/storage
+contracts/artifacts
+contracts/cache
+contracts/typechain-types
+qa/test-results
+qa/playwright-report
+*.log

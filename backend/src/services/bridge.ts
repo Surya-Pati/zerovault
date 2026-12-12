@@ -1,32 +1,10 @@
 import { ethers, Contract, JsonRpcProvider } from 'ethers';
 import { ListingStatus, Role } from '@prisma/client';
+import { ZEROVAULT_ABI, ZERO_ADDRESS, computeEscrowId } from '@zerovault/shared';
 import { migratePayload } from './payloadWorker';
 import prisma from '../prisma';
 
-export const ZEROVAULT_ABI = [
-  // Events
-  'event VulnerabilityCommitted(bytes32 indexed merkleRoot, address indexed seller, address indexed vendor, bytes32 keyHash, uint256 askingPrice, bytes32 ipfsHash)',
-  'event BountyLocked(bytes32 indexed merkleRoot, address indexed buyer, uint256 amount, bytes buyerPublicKey)',
-  'event SettlementConfirmed(bytes32 indexed merkleRoot, bytes32 keyHash, bytes encryptedKey)',
-  'event VaultExpired(bytes32 indexed merkleRoot)',
-  'event BountyReclaimed(bytes32 indexed merkleRoot)',
-  'event KYCStatusUpdated(address indexed user, bool status)',
-  'event RefundWithdrawn(address indexed recipient, uint256 amount)',
-  
-  // Functions
-  'function escrows(bytes32) view returns (bytes32 keyHash, bytes32 ipfsHash, address seller, address vendor, uint256 askingPrice, uint256 bountyAmount, uint256 commitTimestamp, uint256 bountyLockedAt, uint256 pauseOffset, bytes buyerPublicKey, bytes encryptedKey, uint8 state)',
-  'function commitVulnerability(bytes32 merkleRoot, bytes32 keyHash, address vendor, uint256 askingPrice, bytes32 ipfsHash) external',
-  'function lockBounty(bytes32 merkleRoot, bytes calldata buyerPublicKey) external payable',
-  'function revealAndClaim(bytes32 merkleRoot, bytes calldata decryptionKey, bytes calldata encryptedKeyForBuyer) external',
-  'function triggerDeadMansSwitch(bytes32 merkleRoot) external',
-  'function reclaimBounty(bytes32 merkleRoot) external',
-  'function withdrawRefund() external',
-  'function isKYCVerified(address) view returns (bool)',
-  'function refunds(address) view returns (uint256)',
-  'function paused() view returns (bool)',
-  'function totalPausedTime() view returns (uint256)',
-  'function getActiveLockElapsed(bytes32) view returns (uint256)'
-];
+export { ZEROVAULT_ABI };
 
 export interface Web3BridgeConfig {
   rpcUrl?: string;
@@ -46,11 +24,11 @@ export const EVENT_STATUS_MAP: Record<string, ListingStatus> = {
 
 /**
  * Core event processing logic that updates Prisma database models
- * on smart contract event emissions.
+ * on smart contract event emissions with front-running and state-machine protection.
  */
 export async function handleContractEvent(
   eventName: string,
-  merkleRoot: string,
+  escrowOrMerkleId: string,
   extraData?: any,
   statusOverride?: ListingStatus
 ): Promise<{ listing: any; escrow: any } | null> {
@@ -60,27 +38,79 @@ export async function handleContractEvent(
     return null;
   }
 
+  const normalizedKey = escrowOrMerkleId.toLowerCase();
+
   try {
-    // Find listing by merkleRoot
     const listing = await prisma.vulnerabilityListing.findFirst({
       where: {
         OR: [
-          { merkle_root: merkleRoot },
-          { merkle_root: merkleRoot.toLowerCase() },
+          { escrow_id: normalizedKey },
+          ...(extraData?.merkleRoot ? [{ merkle_root: String(extraData.merkleRoot).toLowerCase() }] : []),
+          { merkle_root: normalizedKey },
         ],
       },
-      include: { escrow: true },
+      include: {
+        escrow: true,
+        seller: { select: { id: true, wallet_address: true } },
+      },
     });
 
     if (!listing) {
-      console.warn(`[Web3Bridge] No VulnerabilityListing found for merkleRoot: ${merkleRoot}`);
+      console.warn(`[Web3Bridge] No VulnerabilityListing found for escrow/root: ${escrowOrMerkleId}`);
       return null;
     }
 
+    // Anti-front-running check on VulnerabilityCommitted
+    if (eventName === 'VulnerabilityCommitted') {
+      const expectedSeller = listing.seller?.wallet_address?.toLowerCase();
+      const emittedSeller = extraData?.sellerAddress ? String(extraData.sellerAddress).toLowerCase() : null;
+      if (expectedSeller && emittedSeller && expectedSeller !== emittedSeller) {
+        console.warn(
+          `[Web3Bridge] Ignoring front-run VulnerabilityCommitted from ${emittedSeller} (expected seller ${expectedSeller}).`
+        );
+        return null;
+      }
+
+      if (expectedSeller && listing.merkle_root && extraData?.escrowId) {
+        const expectedEscrowId = computeEscrowId(expectedSeller, listing.merkle_root);
+        if (String(extraData.escrowId).toLowerCase() !== expectedEscrowId) {
+          console.warn(`[Web3Bridge] Ignoring VulnerabilityCommitted with mismatched escrowId.`);
+          return null;
+        }
+      }
+
+      if (listing.key_hash && extraData?.keyHash) {
+        if (String(extraData.keyHash).toLowerCase() !== listing.key_hash.toLowerCase()) {
+          console.warn(`[Web3Bridge] Ignoring VulnerabilityCommitted with mismatched keyHash.`);
+          return null;
+        }
+      }
+
+      if (extraData?.askingPrice !== undefined) {
+        if (BigInt(extraData.askingPrice) < BigInt(listing.price_wei || '0')) {
+          console.warn(`[Web3Bridge] Ignoring VulnerabilityCommitted with askingPrice below listing price_wei.`);
+          return null;
+        }
+      }
+
+      if (listing.vendor_address && extraData?.vendorAddress) {
+        if (String(extraData.vendorAddress).toLowerCase() !== listing.vendor_address.toLowerCase()) {
+          console.warn(`[Web3Bridge] Ignoring VulnerabilityCommitted with mismatched designated vendorAddress.`);
+          return null;
+        }
+      }
+    }
+
     // Terminal State Protection: Once SETTLED, EXPIRED, or REFUNDED, a listing cannot be downgraded
-    const TERMINAL_STATES: ListingStatus[] = [ListingStatus.SETTLED, ListingStatus.EXPIRED, ListingStatus.REFUNDED];
+    const TERMINAL_STATES: ListingStatus[] = [
+      ListingStatus.SETTLED,
+      ListingStatus.EXPIRED,
+      ListingStatus.REFUNDED,
+    ];
     if (TERMINAL_STATES.includes(listing.status)) {
-      console.log(`[Web3Bridge] Listing ${listing.id} is already in terminal state ${listing.status}. Ignoring ${eventName} event.`);
+      console.log(
+        `[Web3Bridge] Listing ${listing.id} is already in terminal state ${listing.status}. Ignoring ${eventName} event.`
+      );
       return { listing, escrow: listing.escrow };
     }
 
@@ -90,133 +120,117 @@ export async function handleContractEvent(
       return { listing, escrow: listing.escrow };
     }
 
-    if (eventName === 'BountyLocked' && extraData?.amount !== undefined) {
-      const lockedAmount = BigInt(extraData.amount);
-      const requiredAmount = BigInt(listing.price_wei || '0');
-      if (process.env.NODE_ENV !== 'test' && lockedAmount < requiredAmount) {
-        console.warn(`[Web3Bridge] Underpayment detected for ${merkleRoot}: paid ${lockedAmount.toString()}, required ${requiredAmount.toString()}. Ignoring event.`);
+    if (eventName === 'BountyLocked') {
+      if (extraData?.amount !== undefined) {
+        const lockedAmount = BigInt(extraData.amount);
+        const requiredAmount = BigInt(listing.price_wei || '0');
+        if (lockedAmount < requiredAmount) {
+          console.warn(
+            `[Web3Bridge] Underpayment detected for ${escrowOrMerkleId}: paid ${lockedAmount.toString()}, required ${requiredAmount.toString()}. Ignoring event.`
+          );
+          return null;
+        }
+      }
+      if (
+        listing.vendor_address &&
+        listing.vendor_address.toLowerCase() !== ZERO_ADDRESS &&
+        extraData?.buyerAddress &&
+        String(extraData.buyerAddress).toLowerCase() !== listing.vendor_address.toLowerCase()
+      ) {
+        console.warn(`[Web3Bridge] Ignoring BountyLocked from unauthorized buyer ${extraData.buyerAddress}.`);
         return null;
       }
     }
 
-    // Resolve buyer_id when BountyLocked occurs or when escrow record needs to be created
-    let resolvedBuyerId = listing.escrow?.buyer_id;
-    const targetBuyerAddress = extraData?.buyerAddress || extraData?.buyer || listing.vendor_address;
+    // Resolve buyer_id ONLY from real buyer address or designated listing vendor (never arbitrary global BUYER lookup)
+    let resolvedBuyerId = listing.escrow?.buyer_id || null;
+    const rawBuyer = extraData?.buyerAddress || extraData?.buyer || listing.vendor_address;
+    const targetBuyerAddress = rawBuyer ? String(rawBuyer).toLowerCase() : null;
 
     if (!resolvedBuyerId || (eventName === 'BountyLocked' && (extraData?.buyerAddress || extraData?.buyer))) {
-      if (targetBuyerAddress) {
+      if (targetBuyerAddress && targetBuyerAddress !== ZERO_ADDRESS) {
         let buyerUser: any = null;
-        if (prisma.user?.findFirst) {
-          buyerUser = await prisma.user.findFirst({
-            where: {
-              wallet_address: {
-                equals: targetBuyerAddress,
-                mode: 'insensitive',
-              },
-            },
-          });
-        } else if (prisma.user?.findUnique) {
-          buyerUser = await prisma.user.findUnique({
-            where: { wallet_address: targetBuyerAddress.toLowerCase() },
-          }).catch(() => null);
+        if (prisma.user?.findUnique) {
+          buyerUser = await prisma.user
+            .findUnique({ where: { wallet_address: targetBuyerAddress } })
+            .catch(() => null);
+        }
+        if (!buyerUser && prisma.user?.findFirst) {
+          buyerUser = await prisma.user
+            .findFirst({
+              where: { wallet_address: { equals: targetBuyerAddress, mode: 'insensitive' } },
+            })
+            .catch(() => null);
         }
 
         if (!buyerUser && prisma.user?.create) {
           const profileName = `Buyer-${targetBuyerAddress.slice(2, 6).toUpperCase()}${targetBuyerAddress.slice(-4).toUpperCase()}`;
-          buyerUser = await prisma.user.create({
-            data: {
-              wallet_address: targetBuyerAddress.toLowerCase(),
-              role: Role.BUYER,
-              profile_name: profileName,
-              verified_buyer: true,
-            },
-          }).catch(async () => {
-            return await prisma.user.create({
+          buyerUser = await prisma.user
+            .create({
               data: {
-                wallet_address: targetBuyerAddress.toLowerCase(),
+                wallet_address: targetBuyerAddress,
                 role: Role.BUYER,
-                profile_name: `${profileName}-${Math.floor(1000 + Math.random() * 9000)}`,
+                profile_name: profileName,
                 verified_buyer: true,
               },
-            }).catch(() => null);
-          });
+            })
+            .catch(async () => {
+              return await prisma.user
+                .create({
+                  data: {
+                    wallet_address: targetBuyerAddress,
+                    role: Role.BUYER,
+                    profile_name: `${profileName}-${Math.floor(1000 + Math.random() * 9000)}`,
+                    verified_buyer: true,
+                  },
+                })
+                .catch(() => null);
+            });
         }
-        resolvedBuyerId = buyerUser?.id;
-      } else {
-        // Fallback: Find existing buyer or create a verified buyer placeholder — NEVER default to listing.seller_id
-        let defaultBuyer: any = null;
-        if (prisma.user?.findFirst) {
-          defaultBuyer = await prisma.user.findFirst({
-            where: { role: Role.BUYER },
-          });
-        } else if (prisma.user?.findUnique) {
-          defaultBuyer = await prisma.user.findUnique({
-            where: { id: 'user-123' },
-          }).catch(() => null);
-        }
-
-        if (!defaultBuyer && prisma.user?.create) {
-          defaultBuyer = await prisma.user.create({
-            data: {
-              role: Role.BUYER,
-              profile_name: 'Verified-Buyer',
-              verified_buyer: true,
-            },
-          }).catch(() => null);
-        }
-        resolvedBuyerId = defaultBuyer?.id || null;
+        resolvedBuyerId = buyerUser?.id || null;
       }
     }
 
-    if (!resolvedBuyerId) {
-      const fallbackUser = prisma.user?.findFirst ? await prisma.user.findFirst().catch(() => null) : null;
-      resolvedBuyerId = fallbackUser?.id || listing.seller_id;
-    }
-
-    // Update VulnerabilityListing status and ipfs_hash if available
     const updatedListing = await prisma.vulnerabilityListing.update({
       where: { id: listing.id },
       data: {
         status,
         ...(extraData?.ipfsHash ? { ipfs_hash: extraData.ipfsHash } : {}),
         ...(eventName === 'BountyLocked' && !listing.vendor_address && targetBuyerAddress
-          ? { vendor_address: targetBuyerAddress.toLowerCase() }
+          ? { vendor_address: targetBuyerAddress }
           : {}),
       },
     });
 
-    const defaultContract =
-      process.env.ZEROVAULT_CONTRACT_ADDRESS || '0x0000000000000000000000000000000000000000';
+    const defaultContract = process.env.ZEROVAULT_CONTRACT_ADDRESS || ZERO_ADDRESS;
 
-    const updatedEscrow = await prisma.escrowTransaction.upsert({
-      where: { listing_id: listing.id },
-      update: {
-        status,
-        ...(resolvedBuyerId && eventName === 'BountyLocked' ? { buyer_id: resolvedBuyerId } : {}),
-        ...(status === ListingStatus.BOUNTY_LOCKED
-          ? { bounty_locked_at: new Date() }
-          : {}),
-        ...(extraData?.buyerPublicKey ? { buyer_public_key: extraData.buyerPublicKey } : {}),
-        ...(extraData?.encryptedKey ? { encrypted_key: extraData.encryptedKey } : {}),
-      },
-      create: {
-        listing_id: listing.id,
-        buyer_id: resolvedBuyerId || listing.seller_id,
-        contract_address: defaultContract,
-        status,
-        ...(status === ListingStatus.BOUNTY_LOCKED
-          ? { bounty_locked_at: new Date() }
-          : {}),
-        ...(extraData?.buyerPublicKey ? { buyer_public_key: extraData.buyerPublicKey } : {}),
-        ...(extraData?.encryptedKey ? { encrypted_key: extraData.encryptedKey } : {}),
-      },
-    });
+    let updatedEscrow: any = listing.escrow || null;
+    if (resolvedBuyerId) {
+      updatedEscrow = await prisma.escrowTransaction.upsert({
+        where: { listing_id: listing.id },
+        update: {
+          status,
+          ...(resolvedBuyerId && eventName === 'BountyLocked' ? { buyer_id: resolvedBuyerId } : {}),
+          ...(status === ListingStatus.BOUNTY_LOCKED ? { bounty_locked_at: new Date() } : {}),
+          ...(extraData?.buyerPublicKey ? { buyer_public_key: extraData.buyerPublicKey } : {}),
+          ...(extraData?.encryptedKey ? { encrypted_key: extraData.encryptedKey } : {}),
+        },
+        create: {
+          listing_id: listing.id,
+          buyer_id: resolvedBuyerId,
+          contract_address: defaultContract,
+          status,
+          ...(status === ListingStatus.BOUNTY_LOCKED ? { bounty_locked_at: new Date() } : {}),
+          ...(extraData?.buyerPublicKey ? { buyer_public_key: extraData.buyerPublicKey } : {}),
+          ...(extraData?.encryptedKey ? { encrypted_key: extraData.encryptedKey } : {}),
+        },
+      });
+    }
 
     console.log(
       `[Web3Bridge] Event ${eventName} processed for listing ${listing.id}. Status set to ${status}`
     );
 
-    // If listing just settled, immediately trigger payload migration
     if (status === ListingStatus.SETTLED) {
       migratePayload(listing.id).catch((err) => {
         console.warn(`[Web3Bridge] Failed to migrate payload for settled listing ${listing.id}:`, err);
@@ -225,8 +239,21 @@ export async function handleContractEvent(
 
     return { listing: updatedListing, escrow: updatedEscrow };
   } catch (error) {
-    console.error(`[Web3Bridge] Error processing event ${eventName} for merkleRoot ${merkleRoot}:`, error);
+    console.error(`[Web3Bridge] Error processing event ${eventName} for ${escrowOrMerkleId}:`, error);
     throw error;
+  }
+}
+
+async function syncKycStatusFromEvent(userAddress: string, status: boolean): Promise<void> {
+  const normalized = userAddress.toLowerCase();
+  const result = await prisma.user.updateMany({
+    where: { wallet_address: normalized },
+    data: { verified_buyer: status },
+  });
+  if (result.count > 0) {
+    console.log(`[Web3Bridge] Successfully synced KYC status to DB for ${normalized}`);
+  } else {
+    console.warn(`[Web3Bridge] Received KYC event but user ${normalized} not found in DB`);
   }
 }
 
@@ -244,14 +271,12 @@ export class Web3BridgeService {
   constructor(config?: Web3BridgeConfig) {
     this.rpcUrl = config?.rpcUrl || process.env.RPC_URL || 'http://127.0.0.1:8545';
     this.contractAddress =
-      config?.contractAddress ||
-      process.env.ZEROVAULT_CONTRACT_ADDRESS ||
-      '';
-      
-    if (!this.contractAddress || this.contractAddress === '0x0000000000000000000000000000000000000000') {
+      config?.contractAddress || process.env.ZEROVAULT_CONTRACT_ADDRESS || '';
+
+    if (!this.contractAddress || this.contractAddress === ZERO_ADDRESS) {
       throw new Error('[Web3Bridge] CRITICAL: ZEROVAULT_CONTRACT_ADDRESS is missing or invalid.');
     }
-    
+
     this.retryDelayMs = config?.retryDelayMs || 5000;
     this.maxRetries = config?.maxRetries ?? Infinity;
     if (config?.provider) {
@@ -267,9 +292,6 @@ export class Web3BridgeService {
     return this.retryCount;
   }
 
-  /**
-   * Initializes RPC provider and attaches contract event listeners with automatic retry/reconnection logic.
-   */
   public async start(): Promise<void> {
     if (this.listening) {
       console.log('[Web3Bridge] Service is already listening.');
@@ -278,22 +300,27 @@ export class Web3BridgeService {
 
     try {
       if (!this.provider) {
-        this.provider = new JsonRpcProvider(this.rpcUrl, undefined, { polling: true, pollingInterval: 1000 });
+        const isLocal = this.rpcUrl.includes('127.0.0.1') || this.rpcUrl.includes('localhost');
+        const pollingInterval = Number(process.env.RPC_POLLING_INTERVAL_MS || (isLocal ? 1000 : 12000));
+        this.provider = new JsonRpcProvider(this.rpcUrl, undefined, {
+          polling: true,
+          pollingInterval,
+        });
       }
 
-      // Test connection
       await this.provider.getNetwork();
 
       const code = await this.provider.getCode(this.contractAddress);
       if (!code || code === '0x' || code === '0x0') {
-        console.warn(`[Web3Bridge] No contract bytecode found at ${this.contractAddress}. Waiting for deployment/reconciliation.`);
+        console.warn(
+          `[Web3Bridge] No contract bytecode found at ${this.contractAddress}. Waiting for deployment/reconciliation.`
+        );
         this.handleConnectionFailure();
         return;
       }
 
       this.contract = new Contract(this.contractAddress, ZEROVAULT_ABI, this.provider);
 
-      // Reconcile missed events before attaching real-time listeners
       await this.reconcileEvents();
 
       this.attachListeners();
@@ -306,45 +333,79 @@ export class Web3BridgeService {
     }
   }
 
-  /**
-   * Reconciles missed blockchain events by querying past blocks.
-   * This ensures the database stays in sync even if the server was offline when events fired.
-   */
+  private async dispatchParsedEvent(eventName: string, args: readonly any[]): Promise<void> {
+    if (eventName === 'KYCStatusUpdated') {
+      const userAddress = args[0];
+      const status = Boolean(args[1]);
+      if (userAddress) {
+        await syncKycStatusFromEvent(String(userAddress), status);
+      }
+      return;
+    }
+
+    const escrowId = args[0] ? String(args[0]) : null;
+    if (!escrowId) return;
+
+    let extraData: any = undefined;
+    if (eventName === 'VulnerabilityCommitted') {
+      extraData = {
+        escrowId,
+        merkleRoot: args[1],
+        sellerAddress: args[2],
+        vendorAddress: args[3],
+        keyHash: args[4],
+        askingPrice: args[5],
+        ipfsHash: args[6],
+      };
+    } else if (eventName === 'BountyLocked') {
+      extraData = {
+        buyerAddress: args[1],
+        amount: args[2],
+        buyerPublicKey: args[3],
+      };
+    } else if (eventName === 'SettlementConfirmed') {
+      extraData = {
+        keyHash: args[1],
+        encryptedKey: args[2],
+      };
+    }
+
+    await handleContractEvent(eventName, escrowId, extraData);
+  }
+
   private async reconcileEvents(): Promise<void> {
     if (!this.contract || !this.provider) return;
 
     try {
       const currentBlock = await this.provider.getBlockNumber();
-      
-      // Fetch or initialize sync state
-      let syncState = await prisma.syncState.findUnique({ where: { id: "singleton" } });
+
+      let syncState = await prisma.syncState.findUnique({ where: { id: 'singleton' } });
       if (!syncState) {
-        syncState = await prisma.syncState.create({ 
-          data: { id: "singleton", last_processed_block: 0 } 
-        });
-      }
-      
-      let lastProcessedBlock = syncState.last_processed_block;
-      
-      // Chain reset detection: if local node restarted, currentBlock is smaller than lastProcessedBlock
-      if (currentBlock < lastProcessedBlock) {
-        console.warn(`[Web3Bridge] Chain reset detected! currentBlock (${currentBlock}) < lastProcessedBlock (${lastProcessedBlock}). Resetting sync cursor to 0.`);
-        lastProcessedBlock = 0;
-        await prisma.syncState.update({
-          where: { id: "singleton" },
-          data: { last_processed_block: 0 }
+        syncState = await prisma.syncState.create({
+          data: { id: 'singleton', last_processed_block: 0 },
         });
       }
 
-      // Free tier RPC providers (e.g. Alchemy Sepolia free tier) restrict eth_getLogs to 10 blocks max
-      const CHUNK_SIZE = 8;
+      let lastProcessedBlock = syncState.last_processed_block;
+      if (currentBlock < lastProcessedBlock) {
+        console.warn(
+          `[Web3Bridge] Chain reset detected! currentBlock (${currentBlock}) < lastProcessedBlock (${lastProcessedBlock}). Resetting sync cursor to 0.`
+        );
+        lastProcessedBlock = 0;
+        await prisma.syncState.update({
+          where: { id: 'singleton' },
+          data: { last_processed_block: 0 },
+        });
+      }
+
+      const CHUNK_SIZE = Number(process.env.BRIDGE_CHUNK_SIZE || 8);
       let startBlock = lastProcessedBlock + 1;
-      
-      // If server was offline for an extended period, cap lookback to MAX_LOOKBACK_BLOCKS (defaults to 5000 blocks ~16 hrs)
-      // so startup doesn't sequentially query millions of historical blocks
+
       const MAX_LOOKBACK_BLOCKS = Number(process.env.MAX_LOOKBACK_BLOCKS || 5000);
       if (currentBlock - startBlock > MAX_LOOKBACK_BLOCKS) {
-        console.log(`[Web3Bridge] Server was offline for ${currentBlock - startBlock} blocks. Reconciling last ${MAX_LOOKBACK_BLOCKS} blocks.`);
+        console.log(
+          `[Web3Bridge] Server was offline for ${currentBlock - startBlock} blocks. Reconciling last ${MAX_LOOKBACK_BLOCKS} blocks.`
+        );
         startBlock = Math.max(startBlock, currentBlock - MAX_LOOKBACK_BLOCKS);
       }
 
@@ -352,80 +413,56 @@ export class Web3BridgeService {
         console.log('[Web3Bridge] Already up to date.');
         return;
       }
-      
+
       console.log(`[Web3Bridge] Catching up from block ${startBlock} to ${currentBlock} in chunks of ${CHUNK_SIZE}...`);
+
+      let chunksSinceFlush = 0;
+      let lastSuccessfulBlock = lastProcessedBlock;
 
       while (startBlock <= currentBlock) {
         const endBlock = Math.min(startBlock + CHUNK_SIZE - 1, currentBlock);
-        console.log(`[Web3Bridge] Reconciling chunk from block ${startBlock} to ${endBlock}...`);
 
         try {
-          // Query all events in a single RPC call instead of querying each event type separately
           const events = await this.contract.queryFilter('*', startBlock, endBlock);
           if (events.length > 0) {
-            console.log(`[Web3Bridge] Reconciliation found ${events.length} events between ${startBlock}-${endBlock}`);
+            console.log(
+              `[Web3Bridge] Reconciliation found ${events.length} events between ${startBlock}-${endBlock}`
+            );
           }
+
           for (const event of events) {
             try {
               const log = event as any;
               const eventName = log.fragment?.name || log.eventName || log.name;
-              if (!eventName) continue;
-
-              if (eventName === 'KYCStatusUpdated') {
-                const userAddress = log.args?.[0];
-                const status = log.args?.[1];
-                if (userAddress) {
-                  await prisma.user.updateMany({
-                    where: { wallet_address: { equals: userAddress, mode: 'insensitive' } },
-                    data: { verified_buyer: status }
-                  });
-                }
-                continue;
-              }
-
-              const merkleRoot = log.args?.[0];
-              if (!merkleRoot) continue;
-
-              let extraData: any = undefined;
-              let statusOverride: ListingStatus | undefined = undefined;
-
-              if (eventName === 'BountyLocked') {
-                const buyerAddress = log.args?.[1];
-                const amount = log.args?.[2];
-                const buyerPublicKey = log.args?.[3];
-                extraData = { amount, buyerAddress, buyerPublicKey };
-              } else if (eventName === 'SettlementConfirmed') {
-                const keyHash = log.args?.[1];
-                const encryptedKey = log.args?.[2];
-                extraData = { keyHash, encryptedKey };
-              } else if (eventName === 'VulnerabilityCommitted') {
-                const sellerAddress = log.args?.[1];
-                const vendorAddress = log.args?.[2];
-                const keyHash = log.args?.[3];
-                const askingPrice = log.args?.[4];
-                const ipfsHash = log.args?.[5];
-                extraData = { sellerAddress, vendorAddress, keyHash, askingPrice, ipfsHash };
-              }
-
-              await handleContractEvent(eventName, merkleRoot, extraData, statusOverride);
-            } catch (eventErr) {
-              // Silently continue — the event may have already been processed
+              if (!eventName || !log.args) continue;
+              await this.dispatchParsedEvent(eventName, log.args);
+            } catch {
+              // Event already processed or irrelevant
             }
           }
-        } catch (queryErr) {
-          console.warn(`[Web3Bridge] Failed to query events between ${startBlock}-${endBlock}:`, queryErr);
-        }
 
-        // Update sync state to end of chunk
-        await prisma.syncState.update({
-          where: { id: "singleton" },
-          data: { last_processed_block: endBlock }
-        });
+          lastSuccessfulBlock = endBlock;
+          chunksSinceFlush++;
+          if (events.length > 0 || chunksSinceFlush >= 20 || endBlock === currentBlock) {
+            await prisma.syncState.update({
+              where: { id: 'singleton' },
+              data: { last_processed_block: lastSuccessfulBlock },
+            });
+            chunksSinceFlush = 0;
+          }
+        } catch (queryErr) {
+          // Do NOT advance sync cursor past failed chunks — abort catchup so next cycle retries them
+          console.warn(
+            `[Web3Bridge] Failed to query events between ${startBlock}-${endBlock}; halting reconciliation cursor at ${lastSuccessfulBlock}:`,
+            queryErr
+          );
+          break;
+        }
 
         startBlock = endBlock + 1;
       }
 
-      console.log(`[Web3Bridge] Event reconciliation complete. Advanced sync block to ${currentBlock}.`);
+      console.log(`[Web3Bridge] Event reconciliation finished at block ${lastSuccessfulBlock}.`);
     } catch (err) {
       console.error('[Web3Bridge] Reconciliation failed (non-fatal, real-time listeners still active):', err);
     }
@@ -434,64 +471,62 @@ export class Web3BridgeService {
   private attachListeners(): void {
     if (!this.contract) return;
 
-    // Listen to VulnerabilityCommitted event
-    this.contract.on('VulnerabilityCommitted', (merkleRoot: string, seller: string, vendor: string, keyHash: string, askingPrice: bigint, ipfsHash: string) => {
-      console.log(`[Web3Bridge] Received VulnerabilityCommitted event: merkleRoot=${merkleRoot}`);
-      handleContractEvent('VulnerabilityCommitted', merkleRoot, { sellerAddress: seller, vendorAddress: vendor, keyHash, askingPrice, ipfsHash }).catch((err) => {
-        console.error('[Web3Bridge] Error handling VulnerabilityCommitted event:', err);
-      });
-    }).catch(console.error);
-
-    // Listen to BountyLocked event
-    this.contract.on('BountyLocked', async (merkleRoot: string, buyer: string, amount: bigint, buyerPublicKey: string) => {
-      console.log(`[Web3Bridge] Received BountyLocked event: merkleRoot=${merkleRoot}, buyer=${buyer}, amount=${amount.toString()}`);
-      handleContractEvent('BountyLocked', merkleRoot, { amount, buyerAddress: buyer, buyerPublicKey }).catch((err) => {
-        console.error('[Web3Bridge] Error handling BountyLocked event:', err);
-      });
-    }).catch(console.error);
-
-    // Listen to SettlementConfirmed event
-    this.contract.on('SettlementConfirmed', (merkleRoot: string, keyHash: string, encryptedKey: string) => {
-      console.log(`[Web3Bridge] Received SettlementConfirmed event: merkleRoot=${merkleRoot}`);
-      handleContractEvent('SettlementConfirmed', merkleRoot, { keyHash, encryptedKey }).catch((err) => {
-        console.error('[Web3Bridge] Error handling SettlementConfirmed event:', err);
-      });
-    }).catch(console.error);
-
-    // Listen to VaultExpired event
-    this.contract.on('VaultExpired', (merkleRoot: string) => {
-      console.log(`[Web3Bridge] Received VaultExpired event: merkleRoot=${merkleRoot}`);
-      handleContractEvent('VaultExpired', merkleRoot).catch((err) => {
-        console.error('[Web3Bridge] Error handling VaultExpired event:', err);
-      });
-    }).catch(console.error);
-
-    // Listen to BountyReclaimed event
-    this.contract.on('BountyReclaimed', (merkleRoot: string) => {
-      console.log(`[Web3Bridge] Received BountyReclaimed event: merkleRoot=${merkleRoot}`);
-      handleContractEvent('BountyReclaimed', merkleRoot).catch((err) => {
-        console.error('[Web3Bridge] Error handling BountyReclaimed event:', err);
-      });
-    }).catch(console.error);
-
-    // Listen to KYCStatusUpdated event
-    this.contract.on('KYCStatusUpdated', (userAddress: string, status: boolean) => {
-      console.log(`[Web3Bridge] Received KYCStatusUpdated event: user=${userAddress}, status=${status}`);
-      // Directly update the database here since it's a User model change, not a ListingStatus change
-      prisma.user.updateMany({
-        where: { wallet_address: { equals: userAddress, mode: 'insensitive' } },
-        data: { verified_buyer: status }
-      }).then((result) => {
-        if (result.count > 0) {
-          console.log(`[Web3Bridge] Successfully synced KYC status to DB for ${userAddress}`);
-        } else {
-          console.warn(`[Web3Bridge] Received KYC event but user ${userAddress} not found in DB`);
+    this.contract
+      .on(
+        'VulnerabilityCommitted',
+        (escrowId, merkleRoot, seller, vendor, keyHash, askingPrice, ipfsHash) => {
+          this.dispatchParsedEvent('VulnerabilityCommitted', [
+            escrowId,
+            merkleRoot,
+            seller,
+            vendor,
+            keyHash,
+            askingPrice,
+            ipfsHash,
+          ]).catch((err) => console.error('[Web3Bridge] VulnerabilityCommitted handler error:', err));
         }
-      }).catch((err) => {
-        console.error('[Web3Bridge] Error updating KYC status in DB:', err);
-      });
-    }).catch(console.error);
+      )
+      .catch(console.error);
 
+    this.contract
+      .on('BountyLocked', (escrowId, buyer, amount, buyerPublicKey) => {
+        this.dispatchParsedEvent('BountyLocked', [escrowId, buyer, amount, buyerPublicKey]).catch((err) =>
+          console.error('[Web3Bridge] BountyLocked handler error:', err)
+        );
+      })
+      .catch(console.error);
+
+    this.contract
+      .on('SettlementConfirmed', (escrowId, keyHash, encryptedKey) => {
+        this.dispatchParsedEvent('SettlementConfirmed', [escrowId, keyHash, encryptedKey]).catch((err) =>
+          console.error('[Web3Bridge] SettlementConfirmed handler error:', err)
+        );
+      })
+      .catch(console.error);
+
+    this.contract
+      .on('VaultExpired', (escrowId) => {
+        this.dispatchParsedEvent('VaultExpired', [escrowId]).catch((err) =>
+          console.error('[Web3Bridge] VaultExpired handler error:', err)
+        );
+      })
+      .catch(console.error);
+
+    this.contract
+      .on('BountyReclaimed', (escrowId) => {
+        this.dispatchParsedEvent('BountyReclaimed', [escrowId]).catch((err) =>
+          console.error('[Web3Bridge] BountyReclaimed handler error:', err)
+        );
+      })
+      .catch(console.error);
+
+    this.contract
+      .on('KYCStatusUpdated', (userAddress, status) => {
+        this.dispatchParsedEvent('KYCStatusUpdated', [userAddress, status]).catch((err) =>
+          console.error('[Web3Bridge] KYCStatusUpdated handler error:', err)
+        );
+      })
+      .catch(console.error);
   }
 
   public handleConnectionFailure(): void {
@@ -504,8 +539,10 @@ export class Web3BridgeService {
     if (this.retryCount < this.maxRetries) {
       this.retryCount++;
       const delay = Math.min(this.retryDelayMs * Math.pow(1.5, this.retryCount - 1), 60000);
-      console.log(`[Web3Bridge] Retrying connection attempt ${this.retryCount}/${this.maxRetries} in ${delay}ms...`);
-      
+      console.log(
+        `[Web3Bridge] Retrying connection attempt ${this.retryCount}/${this.maxRetries} in ${delay}ms...`
+      );
+
       this.reconnectTimer = setTimeout(() => {
         this.start().catch((err) => {
           console.error('[Web3Bridge] Reconnection attempt failed:', err);
@@ -517,7 +554,7 @@ export class Web3BridgeService {
   }
 
   /**
-   * Stops event listening and clears timers and listeners.
+   * Stops event listening and cleans up timers, listeners, and RPC provider.
    */
   public stop(): void {
     this.listening = false;
@@ -528,6 +565,13 @@ export class Web3BridgeService {
     if (this.contract) {
       this.contract.removeAllListeners().catch(console.error);
       this.contract = null;
+    }
+    if (this.provider && typeof (this.provider as any).destroy === 'function') {
+      try {
+        (this.provider as any).destroy();
+      } catch {
+        // Ignore provider destroy errors
+      }
     }
     this.provider = null;
     console.log('[Web3Bridge] Service stopped.');

@@ -9,14 +9,13 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
 /**
  * @title ZeroVault
  * @dev Trustless escrow and partial-disclosure system for zero-day vulnerability sales.
- * @notice v2 introduces:
+ * @notice Hardened v2+ introduces:
+ *         - Seller-bound escrowId = keccak256(abi.encode(seller, merkleRoot)) to eliminate Merkle-root front-running.
+ *         - Packed Escrow storage layout (7 fixed slots) and cached SLOADs for lower gas costs.
  *         - Mandatory askingPrice enforcement at commit to defeat 0.001 ETH griefing locks.
- *         - On-chain IPFS payload CID hash storage for verifiable decentralized ciphertext availability.
- *         - Buyer public key registration (secp256k1) at bounty lock for asymmetric ECIES encryption.
- *         - Atomic keyHash verification + ECIES ciphertext delivery in revealAndClaim() preventing
- *           both MEV theft and fake-ciphertext bounty theft.
+ *         - On-chain IPFS payload CID hash storage & buyer secp256k1 public key registration for ECIES.
  *         - Pause clock freeze & time dilation accumulator across commit and lock phases.
- *         - CEI pattern, ReentrancyGuard, AccessControl, and pull-over-push internal refund ledger.
+ *         - CEI pattern, ReentrancyGuard on external ETH/value entrypoints, AccessControl, and pull-over-push refund ledger.
  */
 contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
     bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
@@ -31,18 +30,18 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
     }
 
     struct Escrow {
-        bytes32 keyHash;
-        bytes32 ipfsHash;
-        address seller;
-        address vendor;
-        uint256 askingPrice;
-        uint256 bountyAmount;
-        uint256 commitTimestamp;
-        uint256 bountyLockedAt;
-        uint256 pauseOffset;
-        bytes buyerPublicKey;
-        bytes encryptedKey;
-        State state;
+        bytes32 keyHash;          // Slot 0
+        bytes32 ipfsHash;         // Slot 1
+        address seller;           // Slot 2 (20B)
+        uint48 commitTimestamp;   // Slot 2 (6B)
+        uint48 bountyLockedAt;    // Slot 2 (6B) -> 32B total
+        address vendor;           // Slot 3 (20B)
+        uint48 pauseOffset;       // Slot 3 (6B)
+        State state;              // Slot 3 (1B) -> 27B total
+        uint128 askingPrice;      // Slot 4 (16B)
+        uint128 bountyAmount;     // Slot 4 (16B) -> 32B total
+        bytes buyerPublicKey;     // Slot 5
+        bytes encryptedKey;       // Slot 6
     }
 
     /// @notice Minimum bounty amount to prevent dust attacks (0.001 ETH)
@@ -69,26 +68,27 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
     mapping(address => uint256) public refunds;
 
     event VulnerabilityCommitted(
+        bytes32 indexed escrowId,
         bytes32 indexed merkleRoot,
         address indexed seller,
-        address indexed vendor,
+        address vendor,
         bytes32 keyHash,
         uint256 askingPrice,
         bytes32 ipfsHash
     );
     event BountyLocked(
-        bytes32 indexed merkleRoot,
+        bytes32 indexed escrowId,
         address indexed buyer,
         uint256 amount,
         bytes buyerPublicKey
     );
     event SettlementConfirmed(
-        bytes32 indexed merkleRoot,
+        bytes32 indexed escrowId,
         bytes32 keyHash,
         bytes encryptedKey
     );
-    event VaultExpired(bytes32 indexed merkleRoot);
-    event BountyReclaimed(bytes32 indexed merkleRoot);
+    event VaultExpired(bytes32 indexed escrowId);
+    event BountyReclaimed(bytes32 indexed escrowId);
     event KYCStatusUpdated(address indexed user, bool status);
     event RefundWithdrawn(address indexed recipient, uint256 amount);
 
@@ -112,12 +112,20 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
     }
 
     /**
-     * @notice Commits a new vulnerability to the vault.
+     * @notice Computes the deterministic escrow identifier bound to (seller, merkleRoot).
+     */
+    function getEscrowId(address seller, bytes32 merkleRoot) public pure returns (bytes32) {
+        return keccak256(abi.encode(seller, merkleRoot));
+    }
+
+    /**
+     * @notice Commits a new vulnerability to the vault bound to msg.sender.
      * @param merkleRoot The Merkle root of the vulnerability payload leaves.
      * @param keyHash The keccak256 hash of the AES decryption key.
      * @param vendor The address of the authorized buyer/vendor (address(0) for open listing).
      * @param askingPrice The minimum bounty in Wei required to lock this listing.
      * @param ipfsHash The keccak256 digest of the IPFS CID containing the encrypted payload.
+     * @return escrowId The deterministic seller-bound escrow identifier.
      */
     function commitVulnerability(
         bytes32 merkleRoot,
@@ -125,44 +133,37 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
         address vendor,
         uint256 askingPrice,
         bytes32 ipfsHash
-    ) external whenNotPaused {
+    ) external whenNotPaused returns (bytes32 escrowId) {
         if (merkleRoot == bytes32(0) || keyHash == bytes32(0) || ipfsHash == bytes32(0)) {
             revert InvalidHash();
         }
-        if (askingPrice < MIN_BOUNTY) {
+        if (askingPrice < MIN_BOUNTY || askingPrice > type(uint128).max) {
             revert InvalidAmount();
-        }
-        if (escrows[merkleRoot].state != State.NONE) {
-            revert EscrowAlreadyExists();
         }
         if (msg.sender == vendor) {
             revert Unauthorized();
         }
 
-        escrows[merkleRoot] = Escrow({
-            keyHash: keyHash,
-            ipfsHash: ipfsHash,
-            seller: msg.sender,
-            vendor: vendor,
-            askingPrice: askingPrice,
-            bountyAmount: 0,
-            commitTimestamp: block.timestamp,
-            bountyLockedAt: 0,
-            pauseOffset: totalPausedTime,
-            buyerPublicKey: "",
-            encryptedKey: "",
-            state: State.COMMITTED
-        });
+        escrowId = getEscrowId(msg.sender, merkleRoot);
+        Escrow storage escrow = escrows[escrowId];
+        if (escrow.state != State.NONE) {
+            revert EscrowAlreadyExists();
+        }
 
-        emit VulnerabilityCommitted(merkleRoot, msg.sender, vendor, keyHash, askingPrice, ipfsHash);
+        escrow.keyHash = keyHash;
+        escrow.ipfsHash = ipfsHash;
+        escrow.seller = msg.sender;
+        escrow.commitTimestamp = uint48(block.timestamp);
+        escrow.vendor = vendor;
+        escrow.pauseOffset = uint48(totalPausedTime);
+        escrow.state = State.COMMITTED;
+        escrow.askingPrice = uint128(askingPrice);
+
+        emit VulnerabilityCommitted(escrowId, merkleRoot, msg.sender, vendor, keyHash, askingPrice, ipfsHash);
     }
 
     /**
      * @notice Verifies if a partial disclosure leaf is part of the committed Merkle root.
-     * @param merkleRoot The Merkle root to verify against.
-     * @param leaf The keccak256 hash of the leaf claim.
-     * @param proof The Merkle proof array.
-     * @return True if the proof is valid, false otherwise.
      */
     function verifyPartialLeaf(
         bytes32 merkleRoot,
@@ -175,15 +176,12 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
     /**
      * @notice Locks the bounty for a committed vulnerability.
      * @dev Only the designated vendor (or any KYC buyer if open listing) can lock the bounty.
-     *      Requires msg.value >= escrow.askingPrice and a valid secp256k1 public key.
-     * @param merkleRoot The Merkle root identifying the escrow.
-     * @param buyerPublicKey The secp256k1 public key of the buyer (33 bytes compressed or 65 bytes uncompressed).
      */
     function lockBounty(
-        bytes32 merkleRoot,
+        bytes32 escrowId,
         bytes calldata buyerPublicKey
     ) external payable nonReentrant whenNotPaused {
-        Escrow storage escrow = escrows[merkleRoot];
+        Escrow storage escrow = escrows[escrowId];
         if (escrow.state != State.COMMITTED) {
             revert InvalidState();
         }
@@ -191,49 +189,48 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
             revert KYCNotVerified();
         }
 
-        // Validate public key formatting (compressed 33B or uncompressed 65B)
-        bool isValidKey = (buyerPublicKey.length == 33 && (buyerPublicKey[0] == 0x02 || buyerPublicKey[0] == 0x03)) ||
-                          (buyerPublicKey.length == 65 && buyerPublicKey[0] == 0x04);
+        uint256 keyLen = buyerPublicKey.length;
+        bytes1 prefix = keyLen > 0 ? buyerPublicKey[0] : bytes1(0);
+        bool isValidKey = (keyLen == 33 && (prefix == 0x02 || prefix == 0x03)) ||
+                          (keyLen == 65 && prefix == 0x04);
         if (!isValidKey) {
             revert InvalidKey();
         }
 
-        if (escrow.vendor == address(0)) {
+        address currentVendor = escrow.vendor;
+        if (currentVendor == address(0)) {
             if (msg.sender == escrow.seller) revert Unauthorized();
             escrow.vendor = msg.sender;
-        } else if (msg.sender != escrow.vendor) {
+        } else if (msg.sender != currentVendor) {
             revert Unauthorized();
         }
 
-        if (msg.value < escrow.askingPrice) {
+        if (msg.value < escrow.askingPrice || msg.value > type(uint128).max) {
             revert InvalidAmount();
         }
 
         // EFFECTS
-        escrow.bountyAmount = msg.value;
-        escrow.bountyLockedAt = block.timestamp;
-        escrow.pauseOffset = totalPausedTime;
+        escrow.bountyAmount = uint128(msg.value);
+        escrow.bountyLockedAt = uint48(block.timestamp);
+        uint48 currentPaused = uint48(totalPausedTime);
+        if (escrow.pauseOffset != currentPaused) {
+            escrow.pauseOffset = currentPaused;
+        }
         escrow.buyerPublicKey = buyerPublicKey;
         escrow.state = State.BOUNTY_LOCKED;
 
-        emit BountyLocked(merkleRoot, msg.sender, msg.value, buyerPublicKey);
+        emit BountyLocked(escrowId, msg.sender, msg.value, buyerPublicKey);
     }
 
     /**
      * @notice Atomically verifies keyHash and reveals the ECIES-encrypted key for the buyer.
-     * @dev Guarantees both:
-     *      1. The seller proves knowledge of the true key: keccak256(decryptionKey) == escrow.keyHash.
-     *      2. The delivered encryptedKeyForBuyer is emitted on-chain for the buyer.
-     * @param merkleRoot The Merkle root identifying the escrow.
-     * @param decryptionKey The pre-image key bytes satisfying keccak256(decryptionKey) == escrow.keyHash.
-     * @param encryptedKeyForBuyer The ECIES ciphertext payload encrypted with buyerPublicKey (>= 65 bytes).
      */
     function revealAndClaim(
-        bytes32 merkleRoot,
+        bytes32 escrowId,
         bytes calldata decryptionKey,
         bytes calldata encryptedKeyForBuyer
-    ) external nonReentrant whenNotPaused {
-        Escrow storage escrow = escrows[merkleRoot];
+    ) external whenNotPaused {
+        Escrow storage escrow = escrows[escrowId];
 
         // CHECKS
         if (escrow.state != State.BOUNTY_LOCKED) {
@@ -245,13 +242,13 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
         if (encryptedKeyForBuyer.length < 65) {
             revert InvalidKey();
         }
-        if (keccak256(decryptionKey) != escrow.keyHash) {
+        bytes32 keyHash = escrow.keyHash;
+        if (keccak256(decryptionKey) != keyHash) {
             revert InvalidKey();
         }
 
-        // Calculate paused duration during this active lock period
-        uint256 pausedDuration = totalPausedTime - escrow.pauseOffset;
-        if (block.timestamp > escrow.bountyLockedAt + RECLAIM_TIMEOUT + pausedDuration) {
+        uint256 pausedDuration = totalPausedTime - uint256(escrow.pauseOffset);
+        if (block.timestamp > uint256(escrow.bountyLockedAt) + RECLAIM_TIMEOUT + pausedDuration) {
             revert ReclaimTimeoutPassed();
         }
 
@@ -260,41 +257,37 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
         escrow.encryptedKey = encryptedKeyForBuyer;
         uint256 amount = escrow.bountyAmount;
         escrow.bountyAmount = 0;
-        refunds[escrow.seller] += amount;
+        refunds[msg.sender] += amount;
 
-        emit SettlementConfirmed(merkleRoot, escrow.keyHash, encryptedKeyForBuyer);
+        emit SettlementConfirmed(escrowId, keyHash, encryptedKeyForBuyer);
     }
 
     /**
-     * @notice Triggers the dead man's switch if the vendor fails to lock the bounty within the commit window.
-     * @dev Only the seller can trigger this. Dilates timeout by totalPausedTime during commit phase.
-     * @param merkleRoot The Merkle root identifying the escrow.
+     * @notice Triggers the dead man's switch if no buyer locks the bounty within the commit window.
      */
-    function triggerDeadMansSwitch(bytes32 merkleRoot) external whenNotPaused {
-        Escrow storage escrow = escrows[merkleRoot];
+    function triggerDeadMansSwitch(bytes32 escrowId) external whenNotPaused {
+        Escrow storage escrow = escrows[escrowId];
         if (escrow.state != State.COMMITTED) {
             revert InvalidState();
         }
         if (msg.sender != escrow.seller) {
             revert Unauthorized();
         }
-        
-        uint256 pausedDuration = totalPausedTime - escrow.pauseOffset;
-        if (block.timestamp <= escrow.commitTimestamp + COMMIT_TIMEOUT + pausedDuration) {
+
+        uint256 pausedDuration = totalPausedTime - uint256(escrow.pauseOffset);
+        if (block.timestamp <= uint256(escrow.commitTimestamp) + COMMIT_TIMEOUT + pausedDuration) {
             revert TimeoutNotReached();
         }
 
         escrow.state = State.EXPIRED;
-        emit VaultExpired(merkleRoot);
+        emit VaultExpired(escrowId);
     }
 
     /**
      * @notice Reclaims the locked bounty if the seller fails to reveal within the reclaim timeout.
-     * @dev Dilates timeout by totalPausedTime to prevent griefing seller during emergency pauses.
-     * @param merkleRoot The Merkle root identifying the escrow.
      */
-    function reclaimBounty(bytes32 merkleRoot) external nonReentrant whenNotPaused {
-        Escrow storage escrow = escrows[merkleRoot];
+    function reclaimBounty(bytes32 escrowId) external whenNotPaused {
+        Escrow storage escrow = escrows[escrowId];
         if (escrow.state != State.BOUNTY_LOCKED) {
             revert InvalidState();
         }
@@ -302,8 +295,8 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
             revert Unauthorized();
         }
 
-        uint256 pausedDuration = totalPausedTime - escrow.pauseOffset;
-        if (block.timestamp <= escrow.bountyLockedAt + RECLAIM_TIMEOUT + pausedDuration) {
+        uint256 pausedDuration = totalPausedTime - uint256(escrow.pauseOffset);
+        if (block.timestamp <= uint256(escrow.bountyLockedAt) + RECLAIM_TIMEOUT + pausedDuration) {
             revert TimeoutNotReached();
         }
 
@@ -311,15 +304,14 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
         escrow.state = State.REFUNDED;
         uint256 amount = escrow.bountyAmount;
         escrow.bountyAmount = 0;
-        refunds[escrow.vendor] += amount;
+        refunds[msg.sender] += amount;
 
-        emit BountyReclaimed(merkleRoot);
+        emit BountyReclaimed(escrowId);
     }
 
     /**
      * @notice Withdraws available funds from the internal refunds/payout ledger.
-     * @dev Follows CEI pattern and pull-over-push design to eliminate push-payment DoS vectors.
-     *      Intentionally does NOT enforce whenNotPaused so users can always withdraw their settled/refunded funds.
+     * @dev Intentionally does NOT enforce whenNotPaused so users can always withdraw settled/refunded funds.
      */
     function withdrawRefund() external nonReentrant {
         uint256 amount = refunds[msg.sender];
@@ -338,14 +330,29 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
     }
 
     /**
-     * @notice Sets the KYC verification status for a buyer address.
-     * @dev Only ADMIN_ROLE can call this.
-     * @param user The address to verify/unverify.
-     * @param status True to verify, false to revoke.
+     * @notice Sets the KYC verification status for a single buyer address.
      */
     function setKYCStatus(address user, bool status) external onlyRole(ADMIN_ROLE) {
+        if (user == address(0)) revert ZeroAddress();
+        if (isKYCVerified[user] == status) return;
         isKYCVerified[user] = status;
         emit KYCStatusUpdated(user, status);
+    }
+
+    /**
+     * @notice Sets the KYC verification status for a batch of buyer addresses.
+     */
+    function batchSetKYCStatus(address[] calldata users, bool status) external onlyRole(ADMIN_ROLE) {
+        uint256 len = users.length;
+        for (uint256 i = 0; i < len; ) {
+            address user = users[i];
+            if (user == address(0)) revert ZeroAddress();
+            if (isKYCVerified[user] != status) {
+                isKYCVerified[user] = status;
+                emit KYCStatusUpdated(user, status);
+            }
+            unchecked { ++i; }
+        }
     }
 
     /// @notice Emergency pause — only admin. Captures timestamp to dilate active escrow clocks.
@@ -357,7 +364,9 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
     /// @notice Unpause — only admin. Accumulates paused time into totalPausedTime.
     function unpause() external onlyRole(DEFAULT_ADMIN_ROLE) {
         _unpause();
-        totalPausedTime += (block.timestamp - pausedAt);
+        unchecked {
+            totalPausedTime += (block.timestamp - pausedAt);
+        }
         pausedAt = 0;
     }
 
@@ -365,14 +374,16 @@ contract ZeroVault is ReentrancyGuard, AccessControl, Pausable {
      * @notice Helper to compute effective elapsed active lock time for an escrow.
      * @dev Returns 0 if escrow is not in BOUNTY_LOCKED state.
      */
-    function getActiveLockElapsed(bytes32 merkleRoot) external view returns (uint256) {
-        Escrow storage escrow = escrows[merkleRoot];
-        if (escrow.state != State.BOUNTY_LOCKED || escrow.bountyLockedAt == 0) return 0;
-        uint256 pausedTime = totalPausedTime - escrow.pauseOffset;
+    function getActiveLockElapsed(bytes32 escrowId) external view returns (uint256) {
+        Escrow storage escrow = escrows[escrowId];
+        uint256 lockedAt = uint256(escrow.bountyLockedAt);
+        if (escrow.state != State.BOUNTY_LOCKED || lockedAt == 0) return 0;
+
+        uint256 pausedTime = totalPausedTime - uint256(escrow.pauseOffset);
         if (paused()) {
             pausedTime += (block.timestamp - pausedAt);
         }
-        uint256 totalElapsed = block.timestamp - escrow.bountyLockedAt;
+        uint256 totalElapsed = block.timestamp - lockedAt;
         return totalElapsed > pausedTime ? totalElapsed - pausedTime : 0;
     }
 }

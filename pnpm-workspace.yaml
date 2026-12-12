@@ -11,3 +11,7 @@ allowBuilds:
   prisma: true
   secp256k1: true
   unrs-resolver: true
+overrides:
+  proxy-addr: '>=2.0.8'
+  body-parser: '>=2.4.0'
+  source-map-js: '>=1.2.2'

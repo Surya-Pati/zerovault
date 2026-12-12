@@ -4,12 +4,6 @@ const forceStandalone = process.env.BUILD_STANDALONE === 'true' || process.env.B
 
 const nextConfig = {
   output: isWindows && !forceStandalone ? undefined : 'standalone',
-  eslint: {
-    ignoreDuringBuilds: true,
-  },
-  typescript: {
-    ignoreBuildErrors: true,
-  },
 };
 
 export default nextConfig;
